@@ -1,7 +1,7 @@
 {
   "name": "cc-live-compact",
-  "version": "0.3.12",
-  "description": "Compress finished tool results in place after each turn, with no model call, leaving the prefix before the cut unchanged. Asks for a compaction through /compact, so it works in headless (SDK) hosts too.",
+  "version": "0.6.0",
+  "description": "Keep long sessions small: preview long tool results on arrival, cut finished ones in place, and let the model fold finished stages. Originals stay on disk and readable. Asks for a compaction through /compact, so it works in headless (SDK) hosts too.",
   "userConfig": {
     "enabled": {
       "type": "boolean",
@@ -11,15 +11,14 @@
     },
     "minTokens": {
       "type": "number",
-      "description": "Context size, in tokens, above which a finished turn is cut.",
-      "default": 20000,
+      "description": "Context size, in tokens, from which finished work is cut and folds are offered. Left empty: 55% of the count the engine summarizes at, so it follows the context size you set.",
       "title": "Cut threshold"
     },
     "keepRounds": {
       "type": "number",
-      "description": "Newest finished tool rounds kept verbatim.",
-      "default": 3,
-      "title": "Rounds kept verbatim"
+      "description": "Newest finished tool rounds kept verbatim. 0 keeps none once their task is over.",
+      "title": "Rounds kept verbatim",
+      "default": 3
     },
     "chunkMin": {
       "type": "number",
@@ -38,6 +37,70 @@
       "description": "Hard ceiling, in tokens, past which the engine's own summarizer is left to work. Below it the mod stands down at 80% of the count the engine reports it summarizes at, or at 70% of the window when it reports none.",
       "default": 650000,
       "title": "Official compaction gate"
+    },
+    "localCut": {
+      "type": "boolean",
+      "description": "Replace long results of finished tool rounds with short cards. Off leaves only previews and folds.",
+      "default": true,
+      "title": "Cut finished results"
+    },
+    "cutTiming": {
+      "type": "string",
+      "description": "eager: after every turn that has something to cut. economic: only once the tokens saved are expected to pay for the prompt cache the cut breaks, or the conversation nears the size the engine summarizes at.",
+      "default": "eager",
+      "options": [
+        "eager",
+        "economic"
+      ],
+      "title": "When to cut"
+    },
+    "takeover": {
+      "type": "boolean",
+      "title": "Stand in for the automatic summary",
+      "description": "When the engine is about to summarize the conversation, cut old results and apply waiting folds instead, if that takes at least a tenth off it.",
+      "default": true
+    },
+    "turnEndMinGain": {
+      "type": "number",
+      "description": "Tokens a cut must save in all before it is asked for; 0 asks for any.",
+      "default": 0,
+      "title": "Smallest worthwhile cut"
+    },
+    "keepTokens": {
+      "type": "number",
+      "description": "Most tokens the rounds kept verbatim may hold together; the newest always stays. 0 counts rounds only.",
+      "default": 0,
+      "title": "Weight kept verbatim"
+    },
+    "cutFailed": {
+      "type": "boolean",
+      "description": "Also replace failed results of 4,000 tokens or more, with an excerpt that keeps their diagnostics.",
+      "default": false,
+      "title": "Excerpt long failures"
+    },
+    "ingressOffload": {
+      "type": "boolean",
+      "description": "Archive a long tool result before it is first sent and show the model a preview it can page through.",
+      "default": false,
+      "title": "Preview long results on arrival"
+    },
+    "ingressMinTokens": {
+      "type": "number",
+      "description": "Never preview a result below this many tokens; 0 leaves the threshold to the price of a trip back.",
+      "default": 0,
+      "title": "Smallest result to preview"
+    },
+    "stageFold": {
+      "type": "boolean",
+      "description": "Offer finished stretches of the conversation to the model for a summary of its own, when that pays.",
+      "default": true,
+      "title": "Let the model fold stages"
+    },
+    "foldConservatism": {
+      "type": "string",
+      "description": "How many times over a fold must pay for itself: standard (once), light (twice, with longer instructions), or a number.",
+      "default": "standard",
+      "title": "Fold caution"
     }
   },
   "license": "MIT",

@@ -2,20 +2,27 @@ import { describe, expect, test } from 'claude-code/testing'
 import {
   applyCuts,
   cardText,
-  isCard,
-  pairingProblem,
   estimateTokens,
+  isCard,
+  isPrompt,
+  isToolFailure,
+  pairingProblem,
+  pressureOf,
   recoveryText,
   roundsFrom,
   selectCuts,
+  sha256Hex,
   shadowHolds,
   shadowPath,
   shadowRead,
   shadowRecord,
-  sha256Hex,
+  sliceEnd,
+  sliceStart,
   CARD_MARK,
   DEFAULT_LIMITS,
+  PREVIEW_MARK,
   type Row,
+  type SelectOptions,
 } from './plan'
 
 /** A text of `tokens` estimated tokens (four characters to the token). */
@@ -641,5 +648,131 @@ describe('a cut that must not cost more than it saves', () => {
     expect(estimateTokens('汉'.repeat(3_000))).toBe(2_000)
     expect(estimateTokens('x'.repeat(4_000))).toBe(1_000)
     expect(estimateTokens('')).toBe(0)
+  })
+})
+
+describe('whose task a round belongs to', () => {
+  const rounds = (count: number, from = 0): Row[] =>
+    Array.from({ length: count }, (_, index) => [
+      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: `t${from + index}`, tool: 'Bash', input: {} }] },
+      { role: 'user' as const, text: '', toolResults: [{ tool_use_id: `t${from + index}`, text: 'x'.repeat(8_000) }] },
+    ]).flat()
+  const cutIds = (rows: Row[], options: Partial<SelectOptions> = {}) =>
+    selectCuts(rows, { ...DEFAULT_LIMITS, keepRounds: 0, totalTokens: 100_000, ...options }).cuts.map((cut) => cut.toolUseId)
+
+  test('a finished task goes in one batch, and the one at hand is left alone', () => {
+    const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(3), { role: 'user', text: 'two' }, ...rounds(6, 3)]
+    expect(cutIds(rows)).toEqual(['t0', 't1', 't2'])
+  })
+
+  test('a round that is kept is kept wherever the host lists it', () => {
+    const task: Row[] = [{ role: 'user', text: 'one' }, ...rounds(5)]
+    // The preserved stretch comes twice: its newest rounds must not be cut in the first copy.
+    const cut = cutIds([...task, ...task], { guard: false, keepRounds: 3 })
+    expect([...new Set(cut)]).toEqual(['t0', 't1'])
+    expect(cutIds([...task, ...task])).toEqual([])
+  })
+
+  test('near the gate a long task gives up its older rounds, all but three', () => {
+    const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(6)]
+    expect(cutIds(rows)).toEqual([])
+    expect(cutIds(rows, { guard: false, keepRounds: 3 })).toEqual(['t0', 't1', 't2'])
+  })
+
+  test('what the host files under the person is not a new task', () => {
+    const notices = [
+      '<command-name>/compact</command-name>',
+      '<local-command-stdout>ok</local-command-stdout>',
+      '<task-notification>a job ended</task-notification>',
+      '<system-reminder>be brief</system-reminder>',
+      '[Request interrupted by user]',
+    ]
+    for (const text of notices) {
+      const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(3), { role: 'user', text }]
+      expect(isPrompt({ role: 'user', text })).toBe(false)
+      expect(cutIds(rows)).toEqual([])
+    }
+    expect(isPrompt({ role: 'user', text: '[From Orca Lead] next, please' })).toBe(true)
+  })
+
+  test('the pressure line sits below the gate, and never below the threshold', () => {
+    expect(pressureOf(293_600, 20_000)).toBe(249_560)
+    expect(pressureOf(100_000, 20_000)).toBe(75_424)
+    expect(pressureOf(30_000, 20_000)).toBe(20_000)
+    expect(pressureOf(0, 20_000)).toBe(Number.POSITIVE_INFINITY)
+  })
+
+  test('the rounds kept can be bounded by weight, but the newest always stays', () => {
+    const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(5), { role: 'user', text: 'two' }]
+    expect(cutIds(rows, { keepRounds: 3 })).toEqual(['t0', 't1'])
+    expect(cutIds(rows, { keepRounds: 3, keepTokens: 4_500 })).toEqual(['t0', 't1', 't2'])
+    expect(cutIds(rows, { keepRounds: 3, keepTokens: 1 })).toEqual(['t0', 't1', 't2', 't3'])
+  })
+
+  test('a plan that saves too little is not made, and a refused card is not tried again', () => {
+    const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(2), { role: 'user', text: 'two' }]
+    expect(cutIds(rows, { minGain: 10_000 })).toEqual([])
+    expect(cutIds(rows, { minGain: 1_000 })).toEqual(['t0', 't1'])
+    expect(cutIds(rows, { refused: new Set(['t0']) })).toEqual(['t1'])
+  })
+
+  test('a preview is short already and stays', () => {
+    const rows: Row[] = [{ role: 'user', text: 'one' }, ...rounds(1), { role: 'user', text: 'two' }]
+    const result = rows[2]?.toolResults?.[0]
+    if (result) result.text = `${PREVIEW_MARK}t0] ${result.text}`
+    expect(cutIds(rows)).toEqual([])
+    // Output that merely quotes one, such as this very source, is no preview.
+    if (result) result.text = result.text.replace('t0]', 'other]')
+    expect(cutIds(rows)).toEqual(['t0'])
+  })
+})
+
+describe('failures', () => {
+  const failure = (lines: string[], isError = false): Row[] => [
+    { role: 'user', text: 'one' },
+    { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'f', tool: 'Bash', input: { command: 'make' } }] },
+    { role: 'user', text: '', toolResults: [{ tool_use_id: 'f', text: lines.join('\n'), isError }] },
+    { role: 'user', text: 'two' },
+  ]
+  const noise = Array.from({ length: 1_500 }, (_, index) => `compiled unit ${index}`)
+  const cut = (rows: Row[], cutFailed: boolean) =>
+    selectCuts(rows, { ...DEFAULT_LIMITS, keepRounds: 0, totalTokens: 100_000, cutFailed }).cuts[0]
+
+  test('are known by what the output says, not only by the flag', () => {
+    expect(isToolFailure('all good')).toBe(false)
+    expect(isToolFailure('all good', true)).toBe(true)
+    expect(isToolFailure('Exit code 2\nmake: *** stop')).toBe(true)
+    expect(isToolFailure('output\n[exit code: 1]')).toBe(true)
+    expect(isToolFailure('output\n[exit code: 0]')).toBe(false)
+    expect(isToolFailure('{"exitCode": 1, "output": ""}')).toBe(true)
+  })
+
+  test('stay whole unless excerpts were asked for', () => {
+    const rows = failure([...noise, 'error: unit 7 is broken', ...noise], true)
+    expect(cut(rows, false)).toBeUndefined()
+    const card = cut(rows, true)?.card ?? ''
+    expect(card).toContain('FAILED')
+    expect(card).toContain('error: unit 7 is broken')
+    expect(card).toContain('compiled unit 1499')
+  })
+
+  test('stay whole when an excerpt could not be fair', () => {
+    const errors = Array.from({ length: 60 }, (_, index) => `error: unit ${index} is broken`)
+    expect(cut(failure([...noise, ...errors, ...noise], true), true)).toBeUndefined()
+  })
+})
+
+describe('text cut to length', () => {
+  test('never ends or starts on half a character', () => {
+    expect(sliceStart('ab😀', 3)).toBe('ab')
+    expect(sliceStart('ab😀', 4)).toBe('ab😀')
+    expect(sliceEnd('😀ab', 3)).toBe('ab')
+    expect(sliceEnd('😀ab', 4)).toBe('😀ab')
+  })
+
+  test('the shortcut for plain text prices it as the long way does', () => {
+    expect(estimateTokens('é'.repeat(10))).toBe(3)
+    expect(estimateTokens('漢'.repeat(3))).toBe(2)
+    expect(estimateTokens(`${'a'.repeat(8)}${'漢'.repeat(3)}`)).toBe(4)
   })
 })

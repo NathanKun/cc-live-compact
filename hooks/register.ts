@@ -1,68 +1,69 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
   applyCuts,
+  distinctTokens,
   isTriggerRow,
+  lastUserIndex,
   pairingProblem,
+  pressureOf,
   rowTokens,
+  savedBy,
   selectCuts,
-  shadowHolds,
-  shadowPath,
-  shadowRead,
-  shadowRecord,
-  CADENCE_AFTER_CUT,
-  CADENCE_FIRST,
-  CADENCE_IDLE,
   BIG_GATE,
+  CADENCE_AFTER_CUT,
+  CADENCE_IDLE,
   CHUNK_MIN,
-  COMPACT_COMMAND,
-  GATE_SHARE,
   KEEP_ROUNDS,
   MARKER,
-  NO_REPORT_GATE_SHARE,
   POINTER_TOKENS,
-  URGENT_TOKENS,
+  TAKEOVER_MIN_STEPS,
+  TAKEOVER_SHARE,
   type Cut,
   type Limits,
-  type PlanStats,
   type Row,
 } from './plan'
+import { CONTEXT_TOOL_NAME } from './archive'
+import { applyFolds, groupsOf } from './fold'
+import {
+  archiveOf,
+  backUp,
+  gateOf,
+  imageResultIds,
+  pairSignature,
+  queueCompact,
+  readingOf,
+  replayOrdering,
+  rowsOf,
+  startOf,
+} from './host'
+import { cutBalance, inventoryOf } from './policy'
+import {
+  afterStep,
+  beginTurn,
+  cardedCalls,
+  offload,
+  openSession,
+  serve,
+  CONTEXT_TOOL_SPEC,
+  type Session,
+  type SessionHolder,
+  type SessionSettings,
+} from './session'
+import { checkLanding, loadState, refusedOf, saveState, updateState } from './state'
+import { reportOf } from './report'
 
 type Options = Readonly<Record<string, string | number | boolean | readonly string[]>>
 
-/**
- * What the last turn read, kept beside the counters so a later look can say
- * why a turn was passed over without the mod having to log anything.
- */
-type Seen = {
-  tokens?: number
-  window: number
-  gate: number
-  rows?: number
-  rowTokens?: number
-  /** What the planner saw on this turn, so a quiet session and a stuck one can
-   * be told apart from the state file alone. */
-  plan?: PlanStats
+type Settings = SessionSettings & {
+  enabled: boolean
+  /** What a plan is held to; the size it starts from is read each time. */
+  limits: Omit<Limits, 'urgentTokens'>
+  localCut: boolean
+  /** Ask for a cut only once it pays for the prompt cache it breaks. */
+  economic: boolean
+  /** Cut in place of the engine's summary, where that frees enough. */
+  takeover: boolean
 }
-
-/**
- * The counters live on disk, not in a module variable: a host may run each
- * turn in a fresh process (`--resume … --fork-session`), and a variable that
- * resets every turn would make the waits meaningless — the mod would ask
- * every turn and the person would read a `Not compacted · …` line every turn.
- */
-type State = {
-  /** Turns since the last ask. */
-  turns: number
-  /** How many turns to wait between asks. */
-  cadence: number
-  seen?: Seen
-  /** The row counts around the last cut, kept as the observable record of it. */
-  cut?: { before: number; after: number }
-  /** Why the last look found the history uncuttable, when it did. */
-  blocked?: string
-}
-
-const FRESH: State = { turns: 0, cadence: CADENCE_FIRST }
 
 /**
  * When the ask in flight started, or 0 when none is.
@@ -89,10 +90,15 @@ export function resetState(): void {
   busySince = 0
 }
 
-function numberOption(options: Options, key: string, fallback: number): number {
+/** A setting as a number of at least `least`, or undefined when it holds none. */
+function numberIn(options: Options, key: string, least: number): number | undefined {
   const value = options[key]
-  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN
+  return Number.isFinite(parsed) && parsed >= least ? parsed : undefined
+}
+
+function numberOption(options: Options, key: string, fallback: number): number {
+  return numberIn(options, key, Number.MIN_VALUE) ?? fallback
 }
 
 function booleanOption(options: Options, key: string, fallback: boolean): boolean {
@@ -103,290 +109,30 @@ function booleanOption(options: Options, key: string, fallback: boolean): boolea
   return fallback
 }
 
-async function homeOf($: EngineInterface): Promise<string | undefined> {
-  try {
-    return (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? undefined
-  } catch {
-    return undefined
+function settingsOf(options: Options): Settings {
+  const limits: Settings['limits'] = {
+    keepRounds: numberIn(options, 'keepRounds', 0) ?? KEEP_ROUNDS,
+    chunkMin: numberOption(options, 'chunkMin', CHUNK_MIN),
+    pointerTokens: numberOption(options, 'pointerTokens', POINTER_TOKENS),
+    bigGate: numberOption(options, 'bigGate', BIG_GATE),
+    keepTokens: numberIn(options, 'keepTokens', 0) ?? 0,
+    cutFailed: booleanOption(options, 'cutFailed', false),
+    minGain: numberIn(options, 'turnEndMinGain', 0) ?? 0,
   }
-}
-
-/** `~/.claude/live-compact/state/<session>.json`, or null without a home. */
-async function statePathOf($: EngineInterface): Promise<string | null> {
-  const home = await homeOf($)
-  if (!home) return null
-  let sessionId = 'session'
-  try {
-    sessionId = await $.session.id()
-  } catch {
-    // The default is a valid folder name; the counters may still stand.
-  }
-  const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, '_') || 'session'
-  return `${home.replace(/[\\/]+$/, '')}/.claude/live-compact/state/${safe}.json`
-}
-
-async function loadState($: EngineInterface): Promise<State> {
-  const path = await statePathOf($)
-  if (!path) return { ...FRESH }
-  try {
-    const parsed = JSON.parse(await $.fs.read(path)) as Partial<State>
-    const turns =
-      typeof parsed.turns === 'number' && Number.isFinite(parsed.turns) && parsed.turns >= 0 ? parsed.turns : 0
-    const cadence =
-      typeof parsed.cadence === 'number' && Number.isFinite(parsed.cadence) && parsed.cadence > 0
-        ? parsed.cadence
-        : CADENCE_FIRST
-    const cut =
-      parsed.cut &&
-      typeof parsed.cut.before === 'number' &&
-      typeof parsed.cut.after === 'number'
-        ? { before: parsed.cut.before, after: parsed.cut.after }
-        : undefined
-    const blocked = typeof parsed.blocked === 'string' ? parsed.blocked : undefined
-    return { turns, cadence, seen: parsed.seen, cut, blocked }
-  } catch {
-    // No file yet, or an unreadable one: start the way a first turn does.
-    return { ...FRESH }
-  }
-}
-
-async function saveState($: EngineInterface, state: State): Promise<void> {
-  const path = await statePathOf($)
-  if (!path) return
-  try {
-    await $.fs.write(path, JSON.stringify(state))
-  } catch {
-    // Not kept: the next turn starts fresh rather than failing the turn.
-  }
-}
-
-type Reading = {
-  /** Input tokens of the last response; 0 when the host has no reading. */
-  tokens: number
-  /** The model's window in tokens; 0 when unknown. */
-  window: number
-  /** The count at which the engine summarizes, when it reports one. */
-  threshold: number | null
-}
-
-/**
- * What the host says about the window. `breakdown: "summary"` estimates
- * locally and sends nothing, and is the only place the engine reports the
- * count its own summarizer fires at.
- */
-async function readingOf($: EngineInterface): Promise<Reading> {
-  const reading: Reading = { tokens: 0, window: 0, threshold: null }
-  try {
-    const context = (await $.session.usage({ breakdown: 'summary' })).context
-    if (typeof context.tokens === 'number' && Number.isFinite(context.tokens) && context.tokens > 0) {
-      reading.tokens = context.tokens
-    }
-    if (typeof context.window === 'number' && Number.isFinite(context.window) && context.window > 0) {
-      reading.window = context.window
-    }
-    const threshold = context.breakdown?.autoCompactThreshold
-    if (typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0) reading.threshold = threshold
-  } catch {
-    // No reading: the mod asks on its cadence and the hook decides.
-  }
-  return reading
-}
-
-/**
- * Where this mod stands down: `GATE_SHARE` of the count the engine reports it
- * summarizes at, or `NO_REPORT_GATE_SHARE` of the window when the engine
- * reports no count. Past that the summarizer is about to replace the
- * conversation anyway, so a cut would be undone.
- *
- * The share is there because the reported count is not the fire point: a host
- * compacts at a share of the context limit it is configured with. Measured
- * here, a 512k limit at 70% reports 479,000 and fires at 358,400 — the 80%
- * share puts the gate at 383,200 instead of 479,000, which is 25k past the
- * fire point rather than 121k past it. `bigGate` remains the hard ceiling.
- */
-function gateOf(reading: Reading, gate: number): number {
-  const ceiling = reading.threshold
-    ? Math.floor(reading.threshold * GATE_SHARE)
-    : reading.window > 0
-      ? Math.floor(reading.window * NO_REPORT_GATE_SHARE)
-      : 0
-  return ceiling > 0 ? Math.min(gate, ceiling) : gate
-}
-
-/**
- * Whether a break the session's own view reports is only the replay's ordering.
- *
- * The host replays a message it preserved past a compaction, so that view can
- * hold a result before the call it answers. The list the engine sends carries
- * each pair the right way round. A break the wire list also shows is real; one
- * it does not show is the replay's, and standing down on it would refuse every
- * cut this session has left. A host that cannot produce the wire list is taken
- * at its word, as before.
- */
-async function replayOrdering($: EngineInterface, rows: readonly Row[]): Promise<boolean> {
-  const wire = await rowsOf($, 'api')
-  if (!wire) return false
-  return pairingProblem(wire) === null && pairingProblem(rows) !== null
-}
-
-/** The call and result ids a list holds, whichever order the replay put them in. */
-function pairSignature(rows: readonly Row[]): string {
-  const calls: string[] = []
-  const results: string[] = []
-  for (const row of rows) {
-    for (const use of row.toolUses ?? []) calls.push(use.tool_use_id)
-    for (const result of row.toolResults ?? []) results.push(result.tool_use_id)
-  }
-  calls.sort()
-  results.sort()
-  return `${calls.join(',')}|${results.join(',')}`
-}
-
-/** The session's own rows, or null when the host answers with none.
- *
- * `as: 'api'` asks for the list the engine puts on the wire. The two are not
- * the same list: this host replays a preserved message past a compaction, so
- * the session's own view can hold a call and its result in the other order,
- * while the request carries each pair the right way round. Only the wire list
- * says what the API would accept.
- */
-async function rowsOf($: EngineInterface, as?: 'api'): Promise<Row[] | null> {
-  try {
-    const rows = as === 'api' ? await $.session.messages({ as }) : await $.session.messages()
-    return Array.isArray(rows) && rows.length > 0 ? (rows as unknown as Row[]) : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * The call ids whose result carries an image or a document beside its text.
- * The engine rebuilds a row it is handed back from `role`, `text` and its tool
- * blocks alone, so a result like that cannot be replaced with a card without
- * dropping what it holds. The plan leaves its whole row whole.
- */
-async function unrebuildableResultIds($: EngineInterface, agentId?: string): Promise<Set<string>> {
-  const found = new Set<string>()
-  try {
-    const api = agentId === undefined
-      ? await $.session.messages({ as: 'api' })
-      : await $.session.messages({ as: 'api', agentId })
-    if (!Array.isArray(api)) return found
-    for (const message of api) {
-      const content = (message as { content?: unknown }).content
-      if (!Array.isArray(content)) continue
-      for (const block of content) {
-        const typed = block as { type?: string; tool_use_id?: string; content?: unknown }
-        if (typed.type !== 'tool_result' || !typed.tool_use_id) continue
-        const inner = typed.content
-        if (
-          Array.isArray(inner) &&
-          inner.some((part) => {
-            const kind = (part as { type?: string } | null)?.type
-            return typeof kind === 'string' && kind !== 'text'
-          })
-        ) {
-          found.add(typed.tool_use_id)
-        }
-      }
-    }
-  } catch {
-    // No API form to read: the rows are used as given.
-  }
-  return found
-}
-
-/**
- * The path each call's copy goes to, with the session's folder resolved once.
- * The same function names the copy inside the card, so a card always points at
- * the file its own cut wrote — never at a guess.
- */
-async function shadowResolverOf($: EngineInterface): Promise<(toolUseId: string) => string | undefined> {
-  const home = await homeOf($)
-  if (!home) return () => undefined
-  let sessionId = 'session'
-  try {
-    sessionId = await $.session.id()
-  } catch {
-    // The default is a valid folder name; the cut may still stand.
-  }
-  return (toolUseId: string) => shadowPath(home, sessionId, toolUseId)
-}
-
-/**
- * Keeps each original under the shadow root before its card stands. A cut
- * whose text could not be kept is dropped and its result stays as it was.
- *
- * The file is a record, not the bare text: `toolUseId`, `tool`, `chars`, the
- * SHA-256 of the text, and the text itself — pi-live-compact's shape. The
- * digest is what makes the promise checkable from outside; a person who opens
- * a shadow can hash it and learn whether the copy is the one that was cut.
- *
- * A write is read back before its cut stands. pi gets atomicity from a
- * tmp-file rename; `$.fs` here offers no rename, so the same guarantee is
- * bought the other way round: whatever did not read back as this very text is
- * treated as not kept, and that result stays whole in the history.
- */
-async function backUp(
-  $: EngineInterface,
-  cuts: readonly Cut[],
-  shadowOf: (toolUseId: string) => string | undefined,
-): Promise<Cut[]> {
-  if (cuts.length === 0) return []
-
-  const kept: Cut[] = []
-  for (const cut of cuts) {
-    const path = shadowOf(cut.toolUseId)
-    if (!path) continue
-    try {
-      // A shadow already holding this exact text is left as it is: the same
-      // result cut twice — a session resumed and cut again — must not rewrite
-      // the record its first card points at.
-      if (await $.fs.exists(path)) {
-        const held = shadowRead(await $.fs.read(path))
-        if (held && shadowHolds(held, cut.text)) {
-          kept.push(cut)
-          continue
-        }
-      }
-      await $.fs.write(path, JSON.stringify(shadowRecord(cut)))
-      const back = shadowRead(await $.fs.read(path))
-      if (!back || !shadowHolds(back, cut.text)) continue
-      kept.push(cut)
-    } catch {
-      // Not kept: leave that result alone.
-    }
-  }
-  return kept
-}
-
-/**
- * Asks the engine for a compaction the way the person would: `/compact` with
- * this mod's marker as its instructions.
- *
- * `$.session.compact()` is the direct route, and in a headless (-p / SDK) host
- * — every session an embedding application runs — the engine refuses it:
- *
- *   HooksError: $.session.compact: not available in a headless (-p / SDK)
- *   session yet: compaction here runs inside a turn (a /compact prompt)
- *
- * `$.command.run` runs `/compact` as a prompt instead, which those hosts do
- * allow; the event that comes back is `session.compact` with `manual`, and the
- * marker tells this mod's ask from a person's own `/compact`.
- */
-async function queueCompact($: EngineInterface): Promise<void> {
-  try {
-    await $.command.run({ command: COMPACT_COMMAND, args: MARKER })
-  } catch {
-    // The host may refuse a command asked from inside a hook the turn waits
-    // on: ask again once the turn is out and the session is idle.
-    try {
-      $.clock.after(0, () => {
-        void $.command.run({ command: COMPACT_COMMAND, args: MARKER }).catch(() => undefined)
-      })
-    } catch {
-      // Nothing else to try: a cut is an optimisation, not a repair.
-    }
+  const conservatism = options.foldConservatism
+  return {
+    enabled: booleanOption(options, 'enabled', true),
+    limits,
+    // Left out or 0, it follows the engine's own count: see `startOf`.
+    minTokens: numberIn(options, 'minTokens', Number.MIN_VALUE),
+    bigGate: limits.bigGate,
+    localCut: booleanOption(options, 'localCut', true),
+    economic: options.cutTiming === 'economic',
+    takeover: booleanOption(options, 'takeover', true),
+    ingressOffload: booleanOption(options, 'ingressOffload', false),
+    ingressMinTokens: numberIn(options, 'ingressMinTokens', 0) ?? 0,
+    stageFold: booleanOption(options, 'stageFold', true),
+    foldConservatism: typeof conservatism === 'string' || typeof conservatism === 'number' ? conservatism : 'standard',
   }
 }
 
@@ -394,28 +140,37 @@ async function queueCompact($: EngineInterface): Promise<void> {
  * Consider a cut once a turn is out.
  *
  * Three gates, cheapest first: the host's own reading of the window (stand
- * down below `minTokens` and at the count the engine summarizes at), the
+ * down below the start and near the count the engine summarizes at), the
  * session's rows when the host answers with them (a turn with nothing old
  * enough to cut is passed over silently), and the cadence on disk.
  *
  * The rows are what keeps the person from reading a `Not compacted · …` line
  * on every turn, so they are consulted whenever they are big enough to be the
  * conversation rather than the tail some hosts answer with.
+ *
+ * Folds the model wrote during the turn are taken along, and do not wait for
+ * the cadence: they were asked for, and until they land the notice was for
+ * nothing.
  */
-async function attemptCut(
-  $: EngineInterface,
-  limits: Limits,
-  enabled: boolean,
-): Promise<void> {
-  if (!enabled || busyNow()) return
+async function attemptCut($: EngineInterface, settings: Settings, session: Session): Promise<void> {
+  const { limits } = settings
 
   const state = await loadState($)
+  // Read again when the compaction runs: between the ask and that, another
+  // turn may start and be broken off.
+  state.unsettled = session.stop === 'max_tokens' ? 'max_tokens' : undefined
+  if (busyNow()) {
+    await saveState($, state)
+    return
+  }
+  session.store(state)
   state.turns += 1
   // Whatever the last look could not cut is re-read on this one.
   state.blocked = undefined
 
   const reading = await readingOf($)
   const gate = gateOf(reading, limits.bigGate)
+  const start = startOf(reading, gate, settings.minTokens)
   const previous = state.seen
   // The row counts carry over instead of being rebuilt empty: a turn whose rows
   // could not be read would otherwise erase what the last one measured, and the
@@ -428,12 +183,31 @@ async function attemptCut(
     rowTokens: previous?.rowTokens,
   }
 
-  if (reading.tokens > 0 && (reading.tokens < limits.urgentTokens || reading.tokens >= gate)) {
+  // The engine has just summarized: what is left is new, and a cut now would
+  // break the cache the summary's first request has only just written.
+  if (state.resting) {
+    state.resting = undefined
+    await saveState($, state)
+    return
+  }
+  // A response cut off at its output limit is about to be continued: leave the
+  // history it goes on from alone.
+  if (state.unsettled) {
+    await saveState($, state)
+    return
+  }
+
+  const folds = state.folds ?? []
+  const folding = folds.reduce((total, fold) => total + fold.saved, 0)
+  // Past the gate the summarizer has it — unless folds already written bring
+  // the conversation back under it, which is what they were asked for.
+  if (reading.tokens > 0 && ((reading.tokens < start && folds.length === 0) || reading.tokens - folding >= gate)) {
     await saveState($, state)
     return
   }
 
   const rows = await rowsOf($)
+  let taken = folds.length
   if (rows) {
     const total = rows.reduce((sum, row) => sum + rowTokens(row), 0)
     state.seen.rows = rows.length
@@ -457,6 +231,9 @@ async function attemptCut(
       await saveState($, state)
       return
     }
+    checkLanding(state, cardedCalls(rows))
+    const folded = applyFolds(rows, folds)
+    taken = folded.applied.length
     // The same rule the compaction hook applies, read from the same numbers.
     // This used to be gated on the rows' own token total while `selectCuts`
     // gates on the engine's count, and the two disagree by the system prompt —
@@ -469,15 +246,38 @@ async function attemptCut(
     // is no way to tell a whole history from the tail of one, and standing down
     // on rows that might be a tail would mean never cutting at all. With a
     // reading, an empty plan can only mean the ask prints `Not compacted`.
-    const plan = selectCuts(rows, { ...limits, totalTokens: reading.tokens })
+    const plan = planCuts(settings, folded.rows, {
+      tokens: reading.tokens,
+      start,
+      gate,
+      refused: refusedOf(state),
+      folding: taken > 0,
+    })
     state.seen.plan = plan.stats
-    if (reading.tokens > 0 && plan.cuts.length === 0) {
+    if (reading.tokens > 0 && plan.cuts.length === 0 && taken === 0) {
       await saveState($, state)
       return
     }
+
+    if (settings.economic && taken === 0 && reading.tokens < pressureOf(gate, start)) {
+      const saved = savedBy(plan.cuts)
+      // Every request of this turn carried these results; that is the rent.
+      state.rent = (state.rent ?? 0) + saved * Math.max(1, session.turnSteps)
+      const first = plan.cuts[0]?.row ?? 0
+      state.seen.balance = cutBalance(session.policy, {
+        saved,
+        suffix: folded.rows.slice(first).reduce((sum, row) => sum + rowTokens(row), 0) - saved,
+        tokensAfter: (reading.tokens || total) - saved,
+        rent: state.rent,
+      })
+      if (!state.seen.balance.due) {
+        await saveState($, state)
+        return
+      }
+    }
   }
 
-  if (state.turns < state.cadence) {
+  if (state.turns < state.cadence && taken === 0) {
     await saveState($, state)
     return
   }
@@ -492,117 +292,384 @@ async function attemptCut(
   }
 }
 
-/** Records what the next ask has to wait, on disk so a new process keeps it. */
-async function setCadence($: EngineInterface, cadence: number): Promise<void> {
-  const state = await loadState($)
-  state.cadence = cadence
-  state.turns = 0
-  await saveState($, state)
+/** The local cut, as the settings allow it, for a conversation of this size. */
+function planCuts(
+  settings: Settings,
+  rows: readonly Row[],
+  now: {
+    tokens: number
+    start: number
+    gate: number
+    refused: ReadonlySet<string>
+    folding: boolean
+    /** The cut stands in for the engine's summary. */
+    takeover?: boolean
+    images?: ReadonlySet<string>
+    shadowOf?: (toolUseId: string) => string | undefined
+    recall?: string
+  },
+): ReturnType<typeof selectCuts> {
+  const { limits } = settings
+  const plan = selectCuts(rows, {
+    ...limits,
+    urgentTokens: now.start,
+    // The history is being rewritten either way: small cuts ride along free.
+    minGain: now.folding ? 0 : limits.minGain,
+    totalTokens: now.tokens,
+    guard: !now.takeover && now.tokens < pressureOf(now.gate, now.start),
+    // The engine is at its limit, whatever ours say. And in the middle of a turn
+    // the newest round is one the model has yet to read.
+    ...(now.takeover
+      ? { urgentTokens: 0, bigGate: Number.POSITIVE_INFINITY, keepRounds: Math.max(1, limits.keepRounds) }
+      : {}),
+    unrebuildable: now.images,
+    refused: now.refused,
+    shadowOf: now.shadowOf,
+    recall: now.recall,
+  })
+  return settings.localCut ? plan : { ...plan, cuts: [], tokensAfter: plan.tokensBefore }
 }
 
-/** Records the size before and after the cut, for the next read to check. */
-async function setCut($: EngineInterface, before: number, after: number): Promise<void> {
-  const state = await loadState($)
-  state.cut = { before, after }
-  state.turns = 0
-  await saveState($, state)
+type Outcome =
+  | { messages: Row[] }
+  /** Asked ahead of time: a rewrite would do, and none was made. */
+  | { ready: true }
+  /** Why nothing was rewritten; `later` when only the moment was wrong. */
+  | { refused: string; later?: boolean }
+
+/** What the conversation holds that the engine's last count did not: the results since. */
+function unsentTokens(rows: readonly Row[]): number {
+  const sent = rows.findLastIndex((row) => row.role === 'assistant')
+  return rows.slice(sent + 1).reduce((sum, row) => sum + rowTokens(row), 0)
 }
 
-export const register: Register = (on, options) => {
-  const enabled = booleanOption(options, 'enabled', true)
-  const limits: Limits = {
-    urgentTokens: numberOption(options, 'minTokens', URGENT_TOKENS),
-    keepRounds: numberOption(options, 'keepRounds', KEEP_ROUNDS),
-    chunkMin: numberOption(options, 'chunkMin', CHUNK_MIN),
-    pointerTokens: numberOption(options, 'pointerTokens', POINTER_TOKENS),
-    bigGate: numberOption(options, 'bigGate', BIG_GATE),
-  }
+/**
+ * The conversation with its finished results cut and its waiting folds in
+ * place, or why it is left as it is.
+ *
+ * A takeover answers the engine's own compaction, which may come in the middle
+ * of a turn. There the choice is not between a cut and the conversation as it
+ * was but between a cut and a summary, so the task at hand is open to it, the
+ * gate does not apply, and it has to free enough to be worth taking.
+ */
+async function rewriteHistory(
+  $: EngineInterface,
+  holder: SessionHolder,
+  settings: Settings,
+  ask: { messages: unknown; agentId?: string; takeover: boolean; ahead?: boolean; pager: boolean },
+): Promise<Outcome> {
+  const { limits } = settings
+  const { agentId, takeover, pager } = ask
+  const rows = ask.messages as readonly Row[]
+  const follow = await openSession($, holder, settings)
+  const reading = await readingOf($)
+  const gate = gateOf(reading, limits.bigGate)
+  const start = startOf(reading, gate, settings.minTokens)
+  const state = await loadState($)
+  const waiting = agentId === undefined ? (state.folds ?? []) : []
 
-  // ── The cut ───────────────────────────────────────────────────────────────
-  // The compaction this mod asked for, and only that one: a person's own
-  // `/compact` still goes to core's summarizer, untouched.
-  on('session.compact', { trigger: 'manual' }, async ($, e, next) => {
-    // Anyone else's `/compact` — the person's, another plugin's — is not ours.
-    if (e.instructions !== MARKER) return next(e)
-
-    const rows = e.messages as unknown as readonly Row[]
-    const reading = await readingOf($)
-    const gate = gateOf(reading, limits.bigGate)
-
+  if (takeover) {
+    if (reading.tokens === 0) return { refused: 'the size of the conversation is not known' }
+    if (follow.takeoverAt !== undefined && follow.steps - follow.takeoverAt < TAKEOVER_MIN_STEPS) {
+      return { refused: 'the last cut did not make room for long' }
+    }
+  } else {
+    // Asked for after a turn that ended well; another may have run since.
+    if (state.unsettled) return { refused: `the last turn did not come to an end (${state.unsettled})`, later: true }
     // The stand-down promise, read here as well as at the ask: the hook sees
     // the engine's current reading even when the trigger did not.
     if (reading.tokens > 0) {
-      if (reading.tokens < limits.urgentTokens) {
-        await setCadence($, CADENCE_IDLE)
-        return { skip: 'live-compact: conversation below minTokens' }
-      }
-      if (reading.tokens >= gate) {
-        await setCadence($, CADENCE_IDLE)
-        return { skip: 'live-compact: past bigGate, the summarizer has it' }
-      }
+      if (reading.tokens < start && waiting.length === 0) return { refused: 'conversation below minTokens' }
+      const folding = waiting.reduce((total, fold) => total + fold.saved, 0)
+      if (reading.tokens - folding >= gate) return { refused: 'past bigGate, the summarizer has it' }
     }
+  }
 
-    // A history that already breaks tool pairing cannot be repaired by a cut,
-    // and rewriting it would only bury the reason the session stopped answering.
-    // The session's own view replays a preserved message, so a call can arrive
-    // after its own result there; when that is all that is wrong, the wire list
-    // is still whole and the cut goes ahead.
-    const incoming = pairingProblem(rows)
-    const replayed = incoming ? await replayOrdering($, rows) : false
-    if (incoming && !replayed) {
-      await setCadence($, CADENCE_IDLE)
-      return { skip: `live-compact: the session's history already breaks tool pairing (${incoming})` }
-    }
+  // A history that already breaks tool pairing cannot be repaired by a cut,
+  // and rewriting it would only bury the reason the session stopped answering.
+  // The session's own view replays a preserved message, so a call can arrive
+  // after its own result there; when that is all that is wrong, the wire list
+  // is still whole and the cut goes ahead.
+  const incoming = pairingProblem(rows)
+  const replayed = incoming ? await replayOrdering($, rows) : false
+  if (incoming && !replayed) return { refused: `the session's history already breaks tool pairing (${incoming})` }
 
-    const shadowOf = await shadowResolverOf($)
-    const plan = selectCuts(rows, {
-      ...limits,
-      totalTokens: reading.tokens,
-      unrebuildable: await unrebuildableResultIds($, e.agentId),
-      // The card names the copy, so a reader that never saw this mod can still
-      // open the original instead of re-running a call.
-      shadowOf,
+  // A replayed call sits in the list twice, and a fold that took one copy
+  // would leave the other's result unanswered. A cut only swaps text.
+  const folded = applyFolds(rows, replayed ? [] : waiting)
+  const foldTokens = waiting.reduce((sum, fold) => sum + (folded.applied.includes(fold.id) ? fold.saved : 0), 0)
+  // Ahead of time, the size that counts is the one the engine will act at.
+  const size = takeover
+    ? Math.max(reading.tokens + unsentTokens(rows), ask.ahead ? (reading.threshold ?? 0) : 0)
+    : reading.tokens
+  const enough = (cuts: readonly Cut[]): boolean =>
+    !takeover || distinctTokens(rows) - distinctTokens(applyCuts(folded.rows, cuts)) >= size * TAKEOVER_SHARE
+
+  const images = await imageResultIds($, agentId)
+  const archive = await archiveOf($)
+  const plan = planCuts(settings, folded.rows, {
+    tokens: size,
+    start,
+    gate,
+    refused: refusedOf(state),
+    folding: folded.applied.length > 0,
+    takeover,
+    images,
+    // The card names the copy, so a reader that never saw this mod can still
+    // open the original instead of re-running a call.
+    shadowOf: archive?.pathOf,
+    recall: pager ? CONTEXT_TOOL_NAME : undefined,
+  })
+  if (plan.cuts.length === 0 && folded.applied.length === 0) return { refused: 'nothing finished to cut' }
+  if (!enough(plan.cuts)) return { refused: 'cutting would not free enough' }
+  if (ask.ahead) return { ready: true }
+
+  const kept = await backUp($, plan.cuts, archive)
+  if (kept.length === 0 && folded.applied.length === 0) return { refused: 'originals could not be kept' }
+  if (!enough(kept)) return { refused: 'too few originals could be kept' }
+
+  // The `/compact` rows this mod asked for are dropped: they are bookkeeping,
+  // not conversation, and one lands on every cut.
+  const messages = applyCuts(folded.rows, kept).filter((row) => !isTriggerRow(row, MARKER))
+
+  // The list about to be handed back, checked against the same rule the API
+  // enforces: a run of cuts that ended in an unanswered call would cost the
+  // person the session, not a few tokens, so a cut that cannot be handed back
+  // whole is no cut at all.
+  //
+  // A cut replaces text in place and drops the trigger rows alone, so the
+  // pairs it hands back are the ones it was given. When the break it came in
+  // with was the replay's ordering, the same break on the way out is not a
+  // new one — the signature proves nothing was added or removed.
+  const outgoing = pairingProblem(messages)
+  if (outgoing && !(replayed && pairSignature(rows) === pairSignature(messages))) {
+    return { refused: `rebuilt history would break tool pairing (${outgoing})` }
+  }
+
+  if (agentId === undefined) {
+    const cutTokens = savedBy(kept)
+    const promptAt = lastUserIndex(folded.rows)
+    const finished = savedBy(kept.filter((cut) => cut.row < promptAt))
+    const inventory = inventoryOf(groupsOf(messages))
+    follow.policy.onPruned('done', inventory.completedTokens, finished)
+    follow.policy.onPruned('active', inventory.activeTokens, cutTokens - finished)
+    // What the engine would have sent next, had nothing been taken out.
+    const before = (follow.sent || reading.tokens) + unsentTokens(rows)
+    follow.onRewritten({ before, cuts: kept.length, cutTokens, folds: folded.applied.length, foldTokens, takeover })
+  }
+  // The size before and after goes on disk with the wait for the next ask.
+  await updateState($, (latest) => {
+    if (agentId === undefined) follow.store(latest)
+    latest.cadence = CADENCE_AFTER_CUT
+    latest.turns = 0
+    latest.cut = { before: rows.length, after: messages.length }
+    latest.landing = kept.map((cut) => cut.toolUseId)
+    latest.rent = undefined
+    latest.folds = undefined
+  })
+
+  // No `tokensBefore`/`tokensAfter`: the engine measures the list it is given,
+  // and a hook's own figures have been seen to land beside that measure rather
+  // than in place of it, which reads as a conversation twice the size.
+  return { messages }
+}
+
+/**
+ * Records that an ask came to nothing, and what the next one has to wait. When
+ * only the moment was wrong, the next clean turn asks again and folds wait on.
+ */
+async function standDown($: EngineInterface, holder: SessionHolder, reason: string, later = false): Promise<{ skip: string }> {
+  if (later) {
+    await updateState($, (state) => {
+      state.turns = state.cadence
     })
-    if (plan.cuts.length === 0) {
+    return { skip: `live-compact: ${reason}` }
+  }
+  await updateState($, (state) => {
+    state.cadence = CADENCE_IDLE
+    state.turns = 0
+    // Folds that found no place are gone from here on; their originals stay.
+    state.folds = undefined
+  })
+  holder.session?.dropFolds()
+  return { skip: `live-compact: ${reason}` }
+}
+
+type Block = { type: string; [field: string]: unknown }
+
+/** A tool result with its text replaced, or null when it should stay whole. */
+async function previewBlock(
+  $: EngineInterface,
+  session: Session,
+  call: { tool: string; input?: Record<string, unknown> },
+  block: Block,
+): Promise<Block | null> {
+  if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return null
+  const parts = Array.isArray(block.content) ? (block.content as { type: string; text?: unknown }[]) : null
+  const text = parts
+    ? parts.flatMap((part) => (part.type === 'text' && typeof part.text === 'string' ? [part.text] : [])).join('\n')
+    : typeof block.content === 'string'
+      ? block.content
+      : ''
+  try {
+    const arrival = { ...call, toolUseId: block.tool_use_id, text, isError: block.is_error === true }
+    const preview = await offload($, session, arrival)
+    if (preview === null) return null
+    const rest = parts?.filter((part) => part.type !== 'text') ?? []
+    return { ...block, content: [{ type: 'text', text: preview }, ...rest] }
+  } catch {
+    return null
+  }
+}
+
+export const register: Register = (on, options) => {
+  const settings = settingsOf(options)
+  const { limits } = settings
+  const holder: SessionHolder = {}
+  /** Whether the model can page through an archive in this session. */
+  let pager = false
+  /** The arguments of calls still running, for the result that comes back. */
+  const inputs = new Map<string, Record<string, unknown>>()
+
+  // ── The tool and the command ──────────────────────────────────────────────
+  on('session.start', async ($, e, next) => {
+    const result = await next(e)
+    if (!settings.enabled) return result
+    if (settings.ingressOffload || settings.stageFold) {
+      try {
+        const { tool } = await $.tool.register(CONTEXT_TOOL_SPEC)
+        // Under another name the calls would not reach the hook below, and a
+        // preview nobody can open is worse than the output it stands for.
+        pager = tool === CONTEXT_TOOL_NAME
+      } catch {
+        // A host without plugin tools: cuts go on, previews and folds do not.
+      }
+    }
+    try {
+      await $.command.register({
+        name: 'live-compact',
+        description: 'What Live Compact took out of this conversation, and what that really came to',
+        immediate: true,
+      })
+    } catch {
+      // The state file holds the same figures.
+    }
+    return result
+  })
+
+  on('command.run', { command: 'live-compact' }, async ($) => {
+    const [state, reading] = await Promise.all([loadState($), readingOf($)])
+    const running = await openSession($, holder, settings)
+    running.store(state)
+    const gate = gateOf(reading, limits.bigGate)
+    return { text: reportOf(state, { reading, gate, start: startOf(reading, gate, settings.minTokens), settings, pager }) }
+  })
+
+  // It reads this mod's own archive and writes nothing else: asking the person
+  // each time would only teach the model not to look.
+  on('tool.check', { tool: CONTEXT_TOOL_NAME }, () => ({ decision: 'allow' }))
+
+  on('tool.call', { tool: CONTEXT_TOOL_NAME }, async ($, e, next) => {
+    if (!pager) return next(e)
+    if (e.agentId !== undefined) return { deny: 'Only the main conversation has a Live Compact archive.' }
+    const { tool: _tool, tool_use_id: _id, ...input } = e as Record<string, unknown>
+    return serve($, await openSession($, holder, settings), input)
+  })
+
+  // ── Following the conversation ────────────────────────────────────────────
+  on('turn.step', async function* ($, e, next) {
+    const following = settings.enabled && e.agentId === undefined
+    if (following && e.index === 0) {
+      try {
+        await beginTurn($, await openSession($, holder, settings))
+      } catch {
+        // Bookkeeping only: the request goes out whatever happens to it.
+      }
+    }
+    const result = yield* next(e)
+    if (following) {
+      try {
+        await afterStep($, await openSession($, holder, settings), { ...result, model: e.model })
+      } catch {
+        // The same, for the response.
+      }
+    }
+    return result
+  })
+
+  on('tool.call', async ($, e, next) => {
+    if (!pager || e.agentId !== undefined || e.tool === CONTEXT_TOOL_NAME) return next(e)
+    if (settings.ingressOffload && e.tool_use_id) {
+      const { tool: _tool, tool_use_id: id, ...input } = e as Record<string, unknown>
+      inputs.set(id as string, input)
+    }
+    const result = await next(e)
+    if (result.deny !== undefined || result.isError) return result
+    const notice = holder.session?.takeNotice()
+    return notice ? { ...result, context: [...(result.context ?? []), notice] } : result
+  })
+
+  // ── Long results, before they are first sent ──────────────────────────────
+  on('session.append', { door: 'tool-result' }, async ($, e, next) => {
+    if (!pager || !settings.ingressOffload || !settings.enabled) return next(e)
+    if (e.agentId !== undefined || e.origin.kind !== 'tool') return next(e)
+    const { tool } = e.origin
+    const follow = await openSession($, holder, settings)
+    let changed = false
+    const content: typeof e.message.content = []
+    for (const block of e.message.content) {
+      const id = typeof block.tool_use_id === 'string' ? block.tool_use_id : ''
+      const input = inputs.get(id)
+      inputs.delete(id)
+      const preview = await previewBlock($, follow, { tool, input }, block)
+      if (preview) changed = true
+      content.push(preview ?? block)
+    }
+    return next(changed ? { ...e, message: { ...e.message, content } } : e)
+  })
+
+  // ── The cut ───────────────────────────────────────────────────────────────
+  // Two compactions are this mod's to answer: the one it asked for, and the
+  // engine's own at its threshold, when cutting frees enough to stand in for
+  // the summary. A person's own `/compact` always goes to core, untouched.
+  on('session.compact', async ($, e, next) => {
+    if (e.trigger === 'manual' && e.instructions === MARKER) {
+      const outcome = await rewriteHistory($, holder, settings, { ...e, takeover: false, pager })
       // A skip, never `next`: the summarizer must not be handed our marker as
       // an instruction to rewrite the conversation with.
-      await setCadence($, CADENCE_IDLE)
-      return { skip: 'live-compact: nothing finished to cut' }
+      if ('messages' in outcome) return { messages: outcome.messages as unknown as typeof e.messages }
+      const { refused, later } = 'refused' in outcome ? outcome : { refused: 'nothing was cut', later: false }
+      return standDown($, holder, refused, later)
     }
 
-    const kept = await backUp($, plan.cuts, shadowOf)
-    if (kept.length === 0) {
-      await setCadence($, CADENCE_IDLE)
-      return { skip: 'live-compact: originals could not be kept' }
+    const ahead = e.trigger === 'precompute'
+    if ((e.trigger === 'auto' || ahead) && e.agentId === undefined && settings.enabled && settings.takeover) {
+      try {
+        const outcome = await rewriteHistory($, holder, settings, { ...e, takeover: true, ahead, pager })
+        // A summary written ahead of time for a takeover to come is paid for and never read.
+        if ('ready' in outcome) return { skip: 'live-compact: cutting will be enough' }
+        if ('messages' in outcome) return { messages: outcome.messages as unknown as typeof e.messages }
+      } catch {
+        // The engine has to make room now: whatever went wrong, it still can.
+      }
     }
 
-    await setCadence($, CADENCE_AFTER_CUT)
-
-    // The `/compact` rows this mod asked for are dropped: they are bookkeeping,
-    // not conversation, and one lands on every cut.
-    const messages = applyCuts(rows, kept).filter((row) => !isTriggerRow(row, MARKER))
-
-    // The list about to be handed back, checked against the same rule the API
-    // enforces: a run of cuts that ended in an unanswered call would cost the
-    // person the session, not a few tokens, so a cut that cannot be handed back
-    // whole is no cut at all.
-    //
-    // A cut replaces text in place and drops the trigger rows alone, so the
-    // pairs it hands back are the ones it was given. When the break it came in
-    // with was the replay's ordering, the same break on the way out is not a
-    // new one — the signature proves nothing was added or removed.
-    const outgoing = pairingProblem(messages)
-    if (outgoing && !(replayed && pairSignature(rows) === pairSignature(messages))) {
-      await setCadence($, CADENCE_IDLE)
-      return { skip: `live-compact: rebuilt history would break tool pairing (${outgoing})` }
+    // Anyone else's compaction is only noted, since it replaces the history the
+    // counters and the pending folds speak of.
+    const result = await next(e)
+    if (settings.enabled && e.agentId === undefined && e.trigger !== 'precompute' && !('skip' in result)) {
+      const follow = await openSession($, holder, settings)
+      follow.onSummarized()
+      await updateState($, (state) => {
+        follow.store(state)
+        state.resting = true
+        state.rent = undefined
+        state.landing = undefined
+        state.misses = undefined
+        state.folds = undefined
+      })
     }
-
-    await setCut($, rows.length, messages.length)
-
-    // No `tokensBefore`/`tokensAfter`: the engine measures the list it is given,
-    // and a hook's own figures have been seen to land beside that measure rather
-    // than in place of it, which reads as a conversation twice the size.
-    return { messages: messages as unknown as typeof e.messages }
+    return result
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -610,8 +677,14 @@ export const register: Register = (on, options) => {
     // A turn that ended on an API error or an interrupt leaves the request that
     // failed still in the history; asking for a compaction right then rewrites
     // a conversation the engine is already unhappy with. Wait for a clean turn.
-    if (e.reason === 'error' || e.reason === 'aborted') return next(e)
-    await attemptCut($, limits, enabled)
+    const { reason } = e
+    if (reason === 'error' || reason === 'aborted') {
+      // An ask made before this turn may still be waiting to run.
+      if (settings.enabled) await updateState($, (state) => { state.unsettled = reason })
+      return next(e)
+    }
+    inputs.clear()
+    if (settings.enabled) await attemptCut($, settings, await openSession($, holder, settings))
     return next(e)
   })
 }

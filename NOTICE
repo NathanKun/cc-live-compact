@@ -1,0 +1,12 @@
+cc-live-compact, from 0.4.0 on, incorporates portions of Penro Loop 1.1.0
+by Xiangjin Xie (muzhi-xie), https://github.com/muzhi-xie/penro-loop
+Penro Loop: The Endless Ascent Inside a Finite Context Window, arXiv:2612.27532.
+
+Penro Loop is distributed under the Apache License, Version 2.0 (LICENSE-PENRO).
+The policy and its estimators, the ingress previews, the stage fold
+and the archive pager were adapted by way of DSH Live Compact 1.2.x
+(https://github.com/Tranquillitatis-Lab/dsh-live-compact) and changed for the
+Claude Code plugin API. The files concerned say so at their head:
+hooks/policy.ts, hooks/ingress.ts, hooks/fold.ts and hooks/archive.ts.
+
+The rest of cc-live-compact is under the MIT license (LICENSE).

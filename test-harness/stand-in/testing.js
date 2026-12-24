@@ -8,12 +8,14 @@ import { fixture } from './fixtures.js'
 
 export { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 
-export function test(name, fn) {
+export function test(name, ...rest) {
+  const fn = rest.at(-1)
+  const { options } = rest.length > 1 ? rest[0] : {}
   // A test that names a fixture asks the host for it; one that does not runs
   // as it stands.
   if (typeof fn !== 'function' || fn.length < 1) return nodeTest(name, fn)
   return nodeTest(name, async () => {
-    const { $, on } = await fixture()
+    const { $, on } = await fixture({ options })
     await fn($, on)
   })
 }

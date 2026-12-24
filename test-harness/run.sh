@@ -18,4 +18,4 @@ cd "$HOOKS" || exit 1
 # Relative on purpose: `--import` takes a path, but an absolute Windows path
 # (`C:/…`) is read as a URL with scheme `c:` and rejected. The harness is the
 # sibling of `hooks/`, so this is stable.
-exec node --import "../test-harness/loader.mjs" --test plan.test.ts register.test.ts
+exec node --import "../test-harness/loader.mjs" --test ./*.test.ts

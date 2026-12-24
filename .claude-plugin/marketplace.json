@@ -3,12 +3,12 @@
   "owner": {
     "name": "cc-live-compact contributors"
   },
-  "description": "Cut finished tool results in place after each turn, with no model call.",
+  "description": "Keep long Claude Code sessions small without losing what was in them.",
   "plugins": [
     {
       "name": "cc-live-compact",
       "source": "./",
-      "description": "Compress finished tool results in place after each turn, with no model call, leaving the prefix before the cut unchanged."
+      "description": "Preview long tool results on arrival, cut finished ones in place, and let the model fold finished stages. Originals stay on disk and readable."
     }
   ]
 }

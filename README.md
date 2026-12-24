@@ -1,44 +1,224 @@
 # cc-live-compact
 
-Cut finished tool results in place. No model call. Leave the prefix before the cut unchanged.
+Keep long sessions small without losing what was in them.
 
 Long sessions fill up with command output, file reads and tool results. The
-engine's own compaction answers that by asking a model for a summary — an
-expensive call that rewrites a large part of the conversation. This mod takes
-the cheaper route: after each turn it looks at the rounds that have already
-finished, replaces the long results in the older ones with short cards, and
-leaves everything else exactly as it was.
+engine's own compaction answers that by asking a model for a summary of
+everything — an expensive call that rewrites the conversation. This mod works
+in three smaller steps instead, and keeps every original on disk:
+
+| | What happens | When | Breaks the prompt cache |
+|---|---|---|---|
+| **Preview** (off by default) | A long tool result is archived and the model gets its beginning, its first error and its end | as it arrives, before it is first sent | no |
+| **Cut** | Long results of finished rounds become short cards | after a turn, once the conversation is large | yes |
+| **Fold** | The model replaces a finished stage with a summary of its own | offered during a turn, applied when it ends | yes |
+
+When the engine is about to summarize the conversation anyway, in the middle of a
+turn or not, the mod puts its cuts and waiting folds in place first, and the
+summary is made only if that is not enough. See *In place of the engine's summary*.
+
+The model opens any original again, page by page, with the
+`live_compact_context` tool. `/live-compact` shows what the mod did in this
+session and how much smaller that really made the requests.
+
+What it does never depends on which model is running, only on the size of the
+conversation and on the size the engine summarizes at. Change the context size and
+the mod moves along.
 
 A port of [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)
 and [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)
-to Claude Code.
+to Claude Code, level with pi 0.1.8 and dsh 1.2.4. Previews and folds are
+[Penro Loop](https://github.com/muzhi-xie/penro-loop) by Xiangjin Xie, by way of
+dsh. [docs/upstream-2026-12.md](docs/upstream-2026-12.md) lists what was taken
+over, what was not, and why.
+
+> **The defaults are set for few whole-conversation summaries and few rewrites**,
+> not for the lowest bill. [What a cut costs](#what-a-cut-costs) has the figures;
+> [Which settings matter](#which-settings-matter) says what each setting changed.
 
 ## What it does and does not do
 
-- **Only finished rounds.** The newest three tool rounds, and anything the
-  current prompt opened, are never touched. You keep working with the output
-  you just got.
+- **The task at hand is left alone.** Nothing the current prompt opened is cut
+  until the conversation nears the gate; then its newest three tool rounds stay.
+  Of finished tasks the newest three rounds stay too, and the rest goes in one
+  batch.
 - **Only the tail is rebuilt.** Every message before the cut keeps the
-  engine's own handle, so it is sent byte for byte as before; the prompt cache
-  reads it again. Only a row holding a cut result is rebuilt.
-- **No model call.** A card is text produced locally. Nothing is summarized.
-- **The original is kept first.** Each cut result is written to
-  `~/.claude/live-compact/shadow/<session>/<call-id>.json` before its card
-  stands, as a record: `toolUseId`, `tool`, `chars`, the SHA-256 of the text,
-  and the text itself. The shape is pi-live-compact's, so its shadows read the
-  same way. If the record does not read back as exactly this text, the cut is
-  dropped and the result stays.
+  engine's own handle, so it is sent byte for byte as before. Whether the prompt
+  cache then reads it again is up to the provider — see *What a cut costs*.
+- **Cards and previews need no model call.** They are text produced locally. A
+  fold is written by the model in the turn it is working on anyway.
+- **The original is kept first.** Each one is written to
+  `~/.claude/live-compact/shadow/<session>/<call-id>.json` before anything
+  stands in its place, as a record: `toolUseId`, `tool`, `chars`, the SHA-256 of
+  the text, and the text itself. The shape is pi-live-compact's, so its shadows
+  read the same way. If the record does not read back as exactly this text, the
+  result stays. A fold is kept the same way, as `fold-<id>.json`.
 - **Failures are kept.** A result that reported an error keeps its full
-  diagnostics. A row holding a result with an image or a document is never
-  rebuilt — not just that result, because the engine rebuilds a row from its
-  text blocks alone and the image would go with it.
-- **It is not a substitute for compaction.** `/compact` and the engine's own
-  threshold still go to the summarizer, untouched. Past `bigGate` tokens this
-  mod stands down and lets it work.
+  diagnostics, unless `cutFailed` asks for excerpts. A row holding a result with
+  an image or a document is never rebuilt — not just that result, because the
+  engine rebuilds a row from its text blocks alone and the image would go with
+  it.
+- **It is not a substitute for compaction.** A `/compact` you type goes to the
+  summarizer, untouched. At the engine's own threshold this mod answers only when
+  it can take at least a tenth off the conversation; otherwise the summary is made.
+
+## Previews on arrival
+
+Off by default: `ingressOffload` turns them on. They keep the most out of the
+prompt, but the model then sees part of a result where it asked for all of it.
+
+A result that goes through the prompt in full is paid for on every request that
+follows. One that never enters it is not, and nothing has to be rewritten later.
+
+A result is previewed when it is larger than a threshold that weighs carrying it
+against a trip back to the archive: 1,300 tokens at most sizes, more
+when the session has shown that it keeps opening originals again. What the model
+asked to *read* arrives whole up to 12,000 tokens: `Read`, `WebFetch`, and shell
+commands that only print files (`cat`, `sed -n`, `git diff`). Failures arrive
+whole up to 8,000. Edits, to-do lists, other agents' reports and anything read
+from the archive are never touched, and neither is a subagent's work.
+
+```
+ok 1 suite 0 case finished in 0 ms
+…
+[first error @ line 411] error TS2345: Argument of type string
+[omitted lines 31–605, edges may be clipped]
+…
+ok 640 suite 0 case finished in 39 ms
+[live-compact-preview:toolu_01Xy] Preview of 640 lines / ~6013 tokens; ~5289 left out. Full original kept as JSON at ~/.claude/live-compact/shadow/<session>/toolu_01Xy.json; …
+```
+
+JSON and NDJSON are shown by their keys, length, first and last record.
+
+A host that gives plugins no tool of their own gets no previews and no folds:
+the model could not open what was left out.
+
+## Stage folds
+
+During a turn the mod adds up what re-reading the finished part of the
+conversation has cost. Once that reaches the price of folding it, or the
+conversation nears the gate, a notice travels with the next tool result. It
+lists the ranges that may go and asks for a summary of each:
+
+```
+<live_compact_notice>
+Finished ranges you may fold into a summary of your own:
+- r0001..r0015 (48104 tokens, work: Bash npm test -- parser 0)
+…
+```
+
+The model may ignore it. If it answers, the ranges are archived at once and are
+replaced when the turn ends — this host rewrites history only between turns. What
+stands in their place is the model's summary, a directory of the archived lines
+(`fold:<id>#L195-L380`), and the path of the original. Your own messages are
+never folded, and neither is a call without its result, a row with an image or
+the current to-do list. Several summaries can later be folded into one.
+
+At most two notices go out in a turn. After two refused submissions in a turn, or
+three in a row, folding pauses.
+
+## What a cut costs
+
+A cut changes text in the middle of the conversation, and everything after it has
+to be sent again at the price of a cache write. That can cost more than the cut
+saves. Measured over 271 cuts in the transcripts of one machine, on this host:
+
+| Model | Cuts | Median context | Median saved | Prompt read from cache right after |
+|---|---|---|---|---|
+| `claude-opus-5-6` | 49 | 200,889 → 162,974 | 26,235 | 19% |
+| `claude-opus-5.5` through a gateway | 21 | | | 51% |
+| `deepseek-v4.1-flash` variants | most of the rest | | 2,500 – 3,500 | 53 – 87% |
+
+On Opus 5.6 only the system prompt was read back; the whole conversation was
+written to the cache again. The likely reason is that Anthropic's cache looks for
+an earlier entry only some twenty blocks back from each breakpoint, and a cut
+lands further away than that. This is an inference; the 19% is not.
+
+At list price that is roughly $1.00 to re-send the conversation, against some
+$0.05 saved in the ten requests until the next cut (medians). A flat-rate plan is
+not billed this way, but its limits are likely to feel the same tokens.
+
+There is a second price on Claude models. Rewriting the history invalidates the
+signed reasoning in it, and the engine then sends the conversation without the
+reasoning kept so far: over 175 cuts, a median 14,400 tokens beyond what the cards
+saved. So a cut made early gives up something the model may still need, and gets
+little for it. That is why nothing happens before the conversation is large, and
+why folds wait for the end of the turn.
+
+`cutTiming: economic` goes further and waits until what the results have cost to
+carry reaches the price of taking them out, or the conversation nears the gate.
+
+The prices behind that rule, and behind the offer of a fold, are one fixed set of
+ratios for every model: a token written to the cache counts 40 times, a token of
+output 100 times one read from the cache, and a rewrite is taken to send 80% of the
+conversation again. They are those of Opus 5.6 here. Where the cache reads up to
+the edit again, as on DeepSeek, a fold would pay earlier than the mod asks for one.
+
+### What was really saved
+
+The line the host prints after a cut, such as `174.6k → 69.9k tokens`, overstates
+it. Its first figure is the whole request; the second appears to count the text of
+the conversation alone, without the system prompt, the tools and what else goes
+along (inferred from the numbers, not documented). The request after that cut held
+147.1K. Over 106 earlier cuts on Claude the line claimed a median 129K, and the
+requests showed 26K.
+
+`/live-compact` therefore prints the sizes of the requests before and after the
+last rewrite, and the sum over all of them. New messages are included, so a long
+prompt after a cut makes it look smaller than it was.
+
+## Settings
+
+All of them are rows in `/config`.
+
+| Setting | Default | |
+|---|---|---|
+| `enabled` | on | The whole mod |
+| `minTokens` | empty | Below this conversation size nothing is cut or folded. Empty: 55% of the count the engine summarizes at |
+| `bigGate` | 650,000 | Past this the engine's summarizer has it |
+| `ingressOffload` | off | Preview long results on arrival |
+| `ingressMinTokens` | 0 | Never preview below this size; 0 leaves it to the policy |
+| `localCut` | on | Cut finished results |
+| `cutTiming` | `eager` | `eager`: after every turn with something to cut; `economic`: once it pays |
+| `takeover` | on | Cut in place of the engine's summary, when that takes at least a tenth off |
+| `turnEndMinGain` | 0 | Least a cut must save in all |
+| `keepRounds` | 3 | Newest finished rounds kept; 0 keeps none once their task is over |
+| `keepTokens` | 0 | Most tokens those rounds may hold; the newest always stays |
+| `chunkMin` | 1,000 | Smallest result worth a card |
+| `pointerTokens` | 32,000 | Size at which a card keeps two lines at each end |
+| `cutFailed` | off | Excerpt failures of 4,000 tokens or more |
+| `stageFold` | on | Offer folds to the model |
+| `foldConservatism` | `standard` | How many times over a fold must pay: `standard` (once), `light` (twice, with longer instructions) or a number |
+
+`localCut` off and `ingressOffload` on is Penro Loop as published. For the behaviour
+of 0.3, set `minTokens` to 20,000 and turn `stageFold` and `takeover` off.
+
+### Which settings matter
+
+235 sessions of one machine, 53,000 requests, replayed with the engine summarizing
+at 367,000 tokens (2026-12-24). Folds were not part of it, and the model is taken to
+behave the same whatever was cut, so read the figures against one another:
+
+| | Whole-conversation summaries | Rewrites |
+|---|---|---|
+| without the mod | 357 | 0 |
+| cutting from 20,000 tokens on, as before 0.6 | 337 | 551 |
+| starting at 55% (200,000) | 338 | 392 |
+| and standing in at the threshold, bar at a tenth | 317 | 451 |
+
+- **The context size matters most.** Summarizing at 500,000 instead leaves 191 with
+  the mod and 230 without, at 800,000 95 and 115. Whether answers stay as good in a
+  longer conversation was not measured.
+- Starting late costs no summary and avoids three rewrites in ten.
+- `keepRounds` at 3 or 10 and previews on or off moved the count by 1 – 3%.
+- About 1% of what was cut was asked for again within forty requests.
 
 ## When it acts
 
-- Below `minTokens` (default 20,000) it does nothing at all.
+- Below `minTokens` nothing is cut or folded. Left empty it is **55% of** the count
+  the engine reports it summarizes at, so it moves when you change the context size;
+  a number you set does not move. On a host that reports no window it is 20,000.
+  Previews do not wait for a size.
 - At or past `bigGate` (default 650,000) it stands down — and never later than
   **80% of** the count the engine reports it summarizes at
   (`autoCompactThreshold`, read from a local `breakdown: "summary"`), or 70% of
@@ -66,32 +246,86 @@ to Claude Code.
 - A history that already breaks tool pairing is passed over without an ask: the
   hook would refuse the cut anyway, and the only thing the person would read is
   a `Not compacted · …` line nothing in the mod can fix.
-- A turn whose rows shrank by more than half since the last look is passed over
-  too: core's summarizer just replaced the conversation, so nothing old enough
-  and large enough is left to cut, and asking would only print that same line.
+- The first turn after the engine summarized the conversation is passed over: a
+  cut then would break the cache the summary has only just written.
+- A turn whose last response was cut off at its output limit is passed over too,
+  because the host is about to continue it.
+- Folds the model wrote during the turn are applied at once, without waiting for
+  the cadence.
+- A card the host does not keep is tried again twice, then its result is left
+  alone.
 - A result smaller than `chunkMin` (default 1,000 tokens) is not worth a card.
 - A single result over `pointerTokens` (default 32,000) becomes a pointer
   alone, since a tail excerpt of it would be noise. Whether any single result
   can get that large here is a separate question — see *Where the pointer band
   actually is*.
 
-All six settings are rows in `/config` and can be changed there.
+- After a turn that was interrupted, failed or cut off at its output limit it does
+  not cut, also when such a turn slips in between its ask and the compaction. Folds
+  then wait for the next turn that ends well.
+
+### In place of the engine's summary
+
+At its threshold the engine replaces the conversation with a summary, often in the
+middle of a turn. Folds accepted in that turn used to be lost with everything else:
+on the machine this was written on, 27 of 305 automatic summaries threw away
+folds the model had already written (2026-12-24). They stood for about 2M tokens of
+originals; the texts themselves were short, some 700 tokens each time.
+
+Now the mod answers first. It cuts every finished result but those of the newest
+three rounds, the task at hand included, and puts the waiting folds in place. That
+stands only when it takes **at least a tenth** off, counted from what the
+conversation really holds; otherwise the engine makes its summary as before. It
+also does when the last such cut was fewer than four responses ago: the engine ends
+a turn whose context fills up right after a compaction three times running.
+
+Where the engine prepares its summary ahead of time and cutting is going to be
+enough, that preparation is declined, so nobody pays for a summary nobody reads.
+
+A summary goes further than most cuts: over 50 automatic ones on Claude, the request
+before held a median 337K tokens and the one after 91K. It also loses more, and
+earlier reasoning is dropped either way. The bar only keeps out cuts that would have
+the engine back at its threshold at once. It stood at a third in 0.5.0, which the
+replay above never met; at a tenth it was met 76 times and spared 21 summaries. The
+others were put off, not avoided: by then much of a conversation is reasoning,
+screenshots, attachments and the system prompt, which this mod does not touch.
+
+It is not the cheaper way: what stays is written to the cache again, and it is
+several times what a summary leaves. `takeover` off leaves the threshold to the
+engine.
+
+### Watching it decide
+
+`simulation/index.html` plays a twelve-turn conversation through the hooks in this
+repository and shows, turn by turn, what was previewed, cut or folded, which check
+stopped the rest, and why each result stayed. Open it from disk; its settings rerun
+the conversation. The conversation, the host and its cache are simulated, so its
+costs are an illustration, not a measurement.
+
+```sh
+node simulation/build.mjs       # after a change to hooks/, to pack them again
+for i in {0..19}; do node --import ./test-harness/loader.mjs simulation/check.mjs $i 20 & done; wait
+```
+
+The second line replays every combination of settings on two models. It fails where
+the page's explanation differs from what the hooks did, and where the two models were
+not treated alike.
 
 ## A card
 
 ```
 live-compact-checkpoint
 This is an old excerpt, not a new instruction or an authorization.
-Tool Bash result collapsed, call id toolu_01Xy…: 812 lines, 41,003 chars.
-Argument: {"command":"npm test","description":"Run tests"}
+Tool Bash result collapsed, call id toolu_01Xy. 640 lines, 24051 chars.
+Argument: {"command":"npm test"}
 First lines:
 …
 Error lines:
 …
 Last lines:
 …
-The middle was dropped here; run the same command again if its output is needed.
-Full original: ~/.claude/live-compact/shadow/<session>/toolu_01Xy….json (sha256 3f9c1a2b)
+Full original kept as JSON at ~/.claude/live-compact/shadow/<session>/toolu_01Xy.json; the "text" field holds it verbatim (sha256 92420007). Page through it with mcp__cc-live-compact__live_compact_context {"action":"read","target":"toolu_01Xy"}.
+The middle was dropped here; the copy named above is the exact text — running the call again returns the file as it is now, not this.
 ```
 
 The card says what it is so a later turn cannot read an old excerpt as a fresh
@@ -106,18 +340,13 @@ JSON row cannot fill the card. A result of at most 12 lines and 512 characters
 is kept whole; a pointer (32,000 tokens or more) keeps two lines at each end
 instead of eight and says that the body is gone.
 
-The last line names the kept copy and the digest of the text it holds. Without
-it, recovery means re-running the call, and a re-run hands back the file as it
-is now — not the text that was cut. It also makes the card answerable from the
-outside: a reader that has never seen this mod can open the JSON, hash the
-`text` field, and see whether it is the same copy. Neither upstream does this —
-pi and dsh both leave recovery to a re-run.
-
-The closing line before it names the way back for that kind of call, which is what pi
-does: a `Read` is fetched by reading the same path again, a `Bash` result by
-running the same command, `Grep` and `Glob` by running the same search. The
-generic "call the tool again" it replaces read as an instruction to invent a
-call for a result that came from a file the person already named.
+The line before the last names the kept copy and the digest of the text it holds.
+Without it, recovery means re-running the call, and a re-run hands back the file
+as it is now — not the text that was cut. It also makes the card answerable from
+the outside: a reader that has never seen this mod can open the JSON, hash the
+`text` field, and see whether it is the same copy. The path is also how the
+original is found again after a fork has given the session a new id: the tool
+follows the paths the conversation names, and never searches the folder.
 
 **Images are not kept on a card, because this host cannot carry them.** A
 message a hook hands back is rebuilt from `role`, `text` and its tool blocks
@@ -187,7 +416,8 @@ conversation, so several checks that look obvious read wrong. What holds:
   `turn.complete`, and the planner only cuts rounds finished before the last
   result-free user row — which at that moment is the prompt the turn started
   from. So the results a turn just produced are never what that turn cuts; they
-  become candidates on the next one. The hook itself runs after the `/compact`
+  become candidates on the next one, unless the conversation is near the gate and
+  the running task is being cut as well. The hook itself runs after the `/compact`
   row has landed, which is a later row, and that is why one cut can take
   several older rounds at once.
 - **A turn that was passed over says nothing.** No `Not compacted · …` line
@@ -270,6 +500,15 @@ cat ~/.claude/live-compact/state/<id>.json
 | `seen.plan.candidates` | finished rounds old enough to cut |
 | `seen.plan.beforeFloor` | how many of those sit before the last card and are skipped |
 | `seen.plan.floor` | row index of the last card; `-1` means this session has never cut |
+| `seen.balance` | with `cutTiming: economic`, what the ready cut would save and re-send, and how much of its price carrying it has already cost (`rent` against `cost`) |
+| `folds` | folds accepted and not yet applied |
+| `landing` / `misses` | cards the last cut handed over, and how often the host did not keep one |
+| `resting` | the engine has just summarized; the next turn is passed over |
+| `unsettled` | how the last turn ended, when it was not well: `aborted`, `error` or `max_tokens` |
+| `totals` | what `/live-compact` prints |
+| `sizes.before` / `sizes.after` | tokens of the requests around the last rewrite, as the engine counted them; `watch` holds the first until the second is seen |
+| `policy` | what the fold policy has learned about this session |
+| `model` | what answered the last request; sizes on either side of a change of model are not compared |
 | `cut.before` / `cut.after` | row counts either side of the last cut — equal means the text was replaced in place, one less means the `/compact` row was dropped |
 
 The file is written at `turn.complete`, so a reading taken in the middle of a
@@ -283,8 +522,9 @@ Any of these is normal, and none of them writes a line anywhere:
 - no **single** tool result reached `chunkMin` (1,000 tokens) — the round's total
   size is irrelevant, one big result is what pays;
 - every candidate sat before `floor`, i.e. in a part already compacted;
-- the round was inside the newest `keepRounds`;
-- `tokens` outside `[minTokens, gate)`.
+- the round belongs to the task still running, or was inside the newest `keepRounds`;
+- with `cutTiming: economic`, the cut would not pay yet;
+- `tokens` below the start (`minTokens`, or 55% of the engine's count) or past `gate`.
 
 ### Checking a card against its copy
 
@@ -335,8 +575,8 @@ compaction leaves a `system` entry carrying a `compactMetadata` object:
 
 | field | what it tells you |
 |---|---|
-| `trigger` | `manual` when something ran `/compact`; `auto` when the host fired on its own |
-| `durationMs` | tens of milliseconds is this mod swapping tool results for cards, with no model in the loop; tens of seconds is a model writing a summary |
+| `trigger` | `manual` when something ran `/compact`; `auto` when the host fired on its own, whoever answered: `totals.takeovers` in the state file counts this mod's |
+| `durationMs` | tens of seconds is a model writing a summary. Tens of milliseconds is this mod at work, or, with `precomputed: true`, a summary the engine had written beforehand |
 | `preTokens` / `postTokens` | what each side actually took |
 | `cumulativeDroppedTokens` | running total for the session |
 
@@ -373,7 +613,8 @@ for p in glob.glob(os.path.expanduser('~/.claude/projects/*/*.jsonl')):
 ### What a cut cannot reach
 
 Only tool results are replaced. Assistant prose is never cut, so a conversation
-that grows by what the model writes does not shrink, however often the mod runs.
+that grows by what the model writes does not shrink, however often the mod cuts.
+A fold does take it along.
 
 ### Where the pointer band actually is
 
@@ -434,8 +675,8 @@ for (const n of [10000, 30000, 50000]) {
 }' 2>/dev/null
 ```
 
-The band is also on a countdown. A result has to age `keepRounds` before the
-planner will touch it, and a host that summarises the conversation on its own
+The band is also on a countdown. When this was measured a result had to age three
+rounds before the planner would touch it, and a host that summarises the conversation on its own
 first takes it away. First attempt: the 32,634-token read arrived with the engine
 reporting 291,405 tokens, and by the time its third round had closed the host had
 already replaced the history with a summary — 1,121 rows down to 20, 291,405
@@ -481,16 +722,13 @@ runtime is unaffected either way.
 
 ## What it does not cover
 
-- Subagent turns are left alone; only the main conversation is cut.
-- The shadow copies are not fed back into the conversation. A cut result is
-  read back once, immediately after writing, to prove the copy is whole; after
-  that nothing in the mod reads them. Their paths are printed on the cards, so
-  a reader that never saw this README can still open one.
+- Subagent turns are left alone; only the main conversation is previewed, cut and
+  folded.
 - The shadows are not cleaned up. A long-lived session leaves one small JSON
   file per cut result under `shadow/<session>/`. The state files are not cleaned
   up either: one per session id, and a host that forks hands out new ones.
-- It is a prompt-cache optimisation, not a correctness guarantee. Judge it on
-  what a session still remembers, not on a cache-hit percentage alone.
+- It makes a conversation smaller; it does not promise that nothing is missed.
+  Judge it on what a session still remembers, and on `/live-compact`.
 
 ## How it asks for a compaction
 
@@ -508,8 +746,9 @@ So the mod asks the way a person would: it runs `/compact` with a marker as its
 arguments (`$.command.run({ command: 'compact', args: 'live-compact-cut' })`).
 The engine runs that command once the session is idle, the event comes back as
 `session.compact` with `trigger: "manual"`, and the marker in `instructions`
-tells this mod's ask from a `/compact` someone typed — anyone else's goes to
-core's summarizer, untouched.
+tells this mod's ask from a `/compact` someone typed, which goes to core's
+summarizer, untouched. The engine's own compaction (`trigger: "auto"`) needs no
+ask: the mod answers the same event, or passes it on.
 
 The workaround is not original here:
 [cc-autocompact](https://github.com/TrenzDev/cc-autocompact) queues `/compact`
@@ -535,7 +774,7 @@ It asks only when it has a reason, and reads the cheapest thing first:
 1. **The window.** `$.session.usage({ breakdown: "summary" })` answers the
    last response's input tokens, the window, and — inside the local
    breakdown — the count the engine's own summarizer fires at. Below
-   `minTokens`, or at or past that count, nothing is asked.
+   the start, or past the gate, nothing is asked.
 2. **The session's rows**, when `$.session.messages()` answers with them. A
    list adding up to less than `minTokens` is treated as a tail rather than
    the conversation, and decides nothing. A list that is big enough is
@@ -546,6 +785,8 @@ It asks only when it has a reason, and reads the cheapest thing first:
    `~/.claude/live-compact/state/<session>.json` because this host may run each
    turn in a fresh process: an in-process counter resets, and the mod would ask
    every turn.
+4. **The price**, with `cutTiming: economic`: what the ready cut would save on
+   every request, against what it would make the next one send again.
 
 The compaction hook still decides with the conversation the engine hands it,
 which is the whole session. Its `seen` field in the state file records what
@@ -580,34 +821,44 @@ In a headless session on a copy of a real conversation:
   asked, cut what was left to cut on that copy and wrote the shadows: the
   trigger path works end to end.
 
-The engine's own checks, from the environment the port was first built in:
+The engine's own checks, for 0.6.0 on 2.1.357 (2026-12-24):
 
 ```
 claude plugin validate .   →  passes
-claude plugin test .       →  54 pass, 0 fail
+claude plugin test .       →  198 pass, 0 fail
 tsc -p .                   →  clean
 ```
 
-Those three could not be re-run where 0.3.4 was edited (no `claude` on `PATH`),
-and `54 pass` predates the message-level pairing tests added since. What was
-run there instead: `hooks/register.ts` and `hooks/plan.ts` loaded under Node's
-type stripping with a stand-in `$`, driven over a transcript this host really
-produced. That confirmed the trigger asks `/compact live-compact-cut`, the hook
-answers `{ messages }` whose cards keep the tool pairing sound, and a history
-the summarizer just emptied is passed over without an ask.
+Standing in for the summary was also run in the real 2.1.357 engine against a
+stand-in model on the same machine, reading forty files with a 100K window: the mod
+answered six times in the middle of one turn, no summary was made, and the turn
+finished. In two more runs, with a 200K window and a stand-in that folds when asked,
+two folds accepted in the running turn were put in place at the threshold together
+with 20 cuts, under a Claude and a DeepSeek model name alike. The stand-in enforced
+the API's check on signed reasoning as documented; the real API was not involved,
+and the engine did not prepare a summary ahead of time there, so declining one is
+covered by the suites alone.
 
-The suites themselves run with no host and no `claude` on `PATH`:
+0.4.0 has run in live sessions on this machine since 2026-12-24. Before that it was
+checked with a replay, offline, of the 360 transcripts on one
+machine: 75,000 tool results holding 32.9M tokens. Previews would have kept 7.1M
+of those (22%) out of the prompt. In the 153 conversations that could be put back
+together from the file, 597 ranges were offered, folded and applied; every call
+kept its result, every prompt stayed, and all 4,642 directory entries opened. In
+another 186 the file alone does not say which rows were sent, so they were left
+out. The replay found two mistakes the suites had not, both fixed and covered now.
+
+The suites also run with no host and no `claude` on `PATH`:
 
 ```sh
-bash test-harness/run.sh        # → 86 tests, 13 suites, 86 pass, 0 fail, ~0.4 s
+bash test-harness/run.sh        # → 198 tests, 198 pass, 0 fail
 ```
 
 `test-harness/stand-in/testing.js` supplies the one module the suites import —
 `describe`/`test`/`expect` and the `($, on)` fixture — and its neighbour
 `fixtures.js` stands in for the engine beneath the mod. `test-harness/loader.mjs`
 points that specifier at the stand-in and resolves the extensionless `./plan`
-import the way the host does. Five files, 176 lines, no package install; all it
-asks of Node is type stripping, which is on by default from 22.18.
+import the way the host does. No package install; all it asks of Node is type stripping, which is on by default from 22.18.
 
 **It runs `hooks/` itself, not a copy.** `run.sh` changes into `hooks/` before
 starting Node because the fixture imports `register.ts` from the working directory;
@@ -639,4 +890,5 @@ which is where the 222,206 figure above comes from:
 
 ## Licence
 
-MIT.
+MIT (`LICENSE`), except for what is adapted from Penro Loop, which is Apache-2.0
+(`LICENSE-PENRO`). `NOTICE` says which files.

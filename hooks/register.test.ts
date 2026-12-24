@@ -1,119 +1,7 @@
-import type { On } from 'claude-code'
 import { describe, expect, test } from 'claude-code/testing'
 import { isCard, MARKER, shadowPath, shadowRecord } from './plan'
 import { resetState } from './register'
-
-function big(tokens: number): string {
-  return 'x'.repeat(tokens * 4)
-}
-
-type Row = {
-  role: 'user' | 'assistant'
-  text: string
-  toolUses?: unknown[]
-  toolResults?: unknown[]
-  handle?: string
-}
-
-/** Four finished rounds and a fresh prompt: the oldest rounds are cuttable. */
-function conversation(): Row[] {
-  const built: Row[] = [{ role: 'user', text: 'go', handle: 'h0' }]
-  for (let i = 0; i < 4; i += 1) {
-    built.push({
-      role: 'assistant',
-      text: '',
-      toolUses: [{ tool_use_id: `call-${i}`, tool: 'Bash', input: {} }],
-      handle: `h${i * 2 + 1}`,
-    })
-    built.push({
-      role: 'user',
-      text: '',
-      toolResults: [{ tool_use_id: `call-${i}`, text: big(2_000), isError: false }],
-      handle: `h${i * 2 + 2}`,
-    })
-  }
-  built.push({ role: 'user', text: 'and now something else', handle: 'htail' })
-  return built
-}
-
-type EngineOptions = {
-  rows?: Row[]
-  /** The rows the session answers with, read fresh on each call. */
-  getRows?: () => Row[]
-  tokens?: number
-  /** The window the engine reports, when it differs from the test's 200k. */
-  window?: number
-  /** The count the engine reports its own summarizer fires at. */
-  threshold?: number
-  /** The host reports no fill at all, as an embedding host may. */
-  noReading?: boolean
-  /** A home directory, or null for a machine that has neither. */
-  home?: string | null
-  exists?: boolean
-  /** The files the mod has written, kept across turns as the disk is. */
-  disk?: Map<string, string>
-  /** A disk that accepts a write and keeps nothing: the read-back must catch it. */
-  dropWrites?: boolean
-  /** Called once per `$.session.messages({ as: 'api' })` read. */
-  onApiRead?: () => void
-  /** The rows the engine puts on the wire, when they differ from the session's own. */
-  apiRows?: () => Row[]
-  /** Called once per `$.command.run` the mod asks for. */
-  onCommandRun?: (input: { command: string; args?: string }) => void
-}
-
-/**
- * Stands for the engine beneath the plugin. Every hook here answers as a call
- * on `$` does, `{ value }`, and each registers once.
- */
-function engineUnderTest(on: On, options: EngineOptions = {}): void {
-  const seeded = options.rows ?? conversation()
-  const home = options.home === undefined ? '/home/u' : options.home
-  const disk = options.disk ?? new Map<string, string>()
-
-  on('session.messages', (_, e) => {
-    if (e.as === 'api') {
-      options.onApiRead?.()
-      return { value: (options.apiRows ? options.apiRows() : []) as never }
-    }
-    return { value: (options.getRows ? options.getRows() : seeded) as never }
-  })
-  on('session.usage', () => ({
-    value: {
-      context: {
-        tokens: options.noReading ? undefined : (options.tokens ?? 50_000),
-        window: options.window ?? 200_000,
-        breakdown:
-          options.threshold === undefined
-            ? undefined
-            : ({ autoCompactThreshold: options.threshold } as never),
-      },
-      rateLimits: [],
-      startedAt: 0,
-    },
-  }))
-  on('session.id', () => ({ value: 's1' }))
-  on('command.run', (_, e) => {
-    options.onCommandRun?.(e as { command: string; args?: string })
-    return { text: '' }
-  })
-  on('env.get', (_, e) => {
-    if (e.name === 'HOME') return { value: home ?? undefined }
-    return { value: undefined }
-  })
-  on('fs.exists', () => ({ value: options.exists ?? false }))
-  on('fs.read', (_, e) => ({ value: disk.get(e.path as string) ?? '' }))
-  on('fs.write', (_, e) => {
-    if (!options.dropWrites) disk.set(e.path as string, e.text as string)
-    return { value: undefined }
-  })
-  on('clock.after', () => ({ value: undefined }))
-  on('turn.complete', () => ({ text: 'done' }))
-}
-
-function turn($: any): Promise<unknown> {
-  return $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, isAborted: false, turnId: 't1' } as never)
-}
+import { big, conversation, engineUnderTest, turn, type Row } from './test-engine'
 
 type CompactedMessages = {
   text: string
@@ -122,7 +10,7 @@ type CompactedMessages = {
 }[]
 
 describe('the cut', () => {
-  test('an old long result becomes a card and its row is rebuilt', async ($, on) => {
+  test('an old long result becomes a card and its row is rebuilt', { options: { keepRounds: 0 } }, async ($, on) => {
     resetState()
     engineUnderTest(on)
 
@@ -143,9 +31,22 @@ describe('the cut', () => {
     // last request already sent is the one this request opens with.
     expect(messages[0]?.handle).toBe('h0')
     expect(messages[1]?.handle).toBe('h1')
-    // The newest rounds are untouched, handle and all.
-    expect(messages[8]?.handle).toBe('h8')
+    // The task those rounds belong to is over, so they go in the same batch:
+    // one kept back would only break the cache a second time later.
+    for (const row of [4, 6, 8]) expect(isCard(messages[row]?.toolResults?.[0]?.text)).toBe(true)
     expect(messages[9]?.handle).toBe('htail')
+  })
+
+  test('the newest three rounds are kept unless told otherwise', async ($, on) => {
+    resetState()
+    engineUnderTest(on)
+
+    const result = await $.session.compact({ trigger: 'manual', instructions: MARKER, messages: conversation() as never })
+    if ('skip' in result) throw new Error('expected a compaction')
+    const messages = result.messages as unknown as CompactedMessages
+
+    expect(isCard(messages[2]?.toolResults?.[0]?.text)).toBe(true)
+    for (const row of [4, 6, 8]) expect(messages[row]?.handle).toBe(`h${row}`)
   })
 
   test('the counts are left to the engine, which measures the list it is given', async ($, on) => {
@@ -290,7 +191,7 @@ describe('the cut', () => {
     const wire = conversation()
     const session = [
       ...wire,
-      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: 'ghost', tool: 'Bash' }], handle: 'hz' },
+      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: 'ghost', tool: 'Bash', input: {} }], handle: 'hz' },
     ]
     engineUnderTest(on, { apiRows: () => wire })
 
@@ -306,7 +207,7 @@ describe('the cut', () => {
     resetState()
     const session = [
       ...conversation(),
-      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: 'ghost', tool: 'Bash' }], handle: 'hz' },
+      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: 'ghost', tool: 'Bash', input: {} }], handle: 'hz' },
     ]
     engineUnderTest(on)
 
@@ -455,7 +356,7 @@ describe('the trigger', () => {
     let asked = 0
     const rows: Row[] = [
       { role: 'user', text: 'go', handle: 'h0' },
-      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash' }], handle: 'h1' },
+      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash', input: {} }], handle: 'h1' },
       { role: 'user', text: '', toolResults: [{ tool_use_id: 'a', text: big(12_000) }], handle: 'h2' },
       { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'b', tool: 'Read' }], handle: 'h3' },
       { role: 'user', text: '', toolResults: [{ tool_use_id: 'b', text: big(12_000) }], handle: 'h4' },
@@ -474,7 +375,7 @@ describe('the trigger', () => {
     const disk = new Map<string, string>()
     const rows: Row[] = [
       { role: 'user', text: 'go', handle: 'h0' },
-      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash' }], handle: 'h1' },
+      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash', input: {} }], handle: 'h1' },
       { role: 'user', text: '', toolResults: [{ tool_use_id: 'ghost', text: big(12_000) }], handle: 'h2' },
       { role: 'user', text: '', toolResults: [{ tool_use_id: 'a', text: big(12_000) }], handle: 'h3' },
     ]
@@ -497,8 +398,8 @@ describe('the trigger', () => {
     const disk = new Map<string, string>()
     const wire = conversation()
     const replayed = [...wire]
-    replayed[1] = wire[2]
-    replayed[2] = wire[1]
+    replayed[1] = wire[2] as Row
+    replayed[2] = wire[1] as Row
     engineUnderTest(on, { rows: replayed, apiRows: () => wire, disk })
 
     await turn($)
@@ -514,8 +415,8 @@ describe('the trigger', () => {
     const disk = new Map<string, string>()
     const wire = conversation()
     const replayed = [...wire]
-    replayed[1] = wire[2]
-    replayed[2] = wire[1]
+    replayed[1] = wire[2] as Row
+    replayed[2] = wire[1] as Row
     engineUnderTest(on, { rows: replayed, disk })
 
     await turn($)
@@ -538,7 +439,7 @@ describe('the trigger', () => {
     )
     const rows: Row[] = [
       { role: 'user', text: 'a compacted summary stands in for the old conversation', handle: 'h0' },
-      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash' }], handle: 'h1' },
+      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'a', tool: 'Bash', input: {} }], handle: 'h1' },
       { role: 'user', text: '', toolResults: [{ tool_use_id: 'a', text: big(1_500) }], handle: 'h2' },
     ]
     engineUnderTest(on, { rows, disk, onCommandRun: () => { asked += 1 } })
@@ -595,8 +496,8 @@ describe('the trigger', () => {
 
 describe('the ask that cannot find anything', () => {
   test('a reading with nothing old enough is passed over without an ask', async ($, on) => {
-    // The rows are the whole conversation — one finished round, and the newest
-    // three are kept verbatim — while the engine reports a 100k context. The
+    // The rows are the whole conversation — one round, of the task still at
+    // hand, which is left alone — while the engine reports a 100k context. The
     // plan is empty, so the ask could only print `Not compacted`, and an ask
     // cannot be taken back once it is made: the hook's only answer is a skip.
     resetState()
@@ -604,9 +505,8 @@ describe('the ask that cannot find anything', () => {
     engineUnderTest(on, {
       rows: [
         { role: 'user', text: 'go' },
-        { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'c1', tool: 'Bash' }] },
+        { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'c1', tool: 'Bash', input: {} }] },
         { role: 'user', text: '', toolResults: [{ tool_use_id: 'c1', text: big(2_000) }] },
-        { role: 'user', text: 'and now something else' },
       ] as never,
       tokens: 100_000,
       onCommandRun: () => {
@@ -631,8 +531,8 @@ describe('the ask that cannot find anything', () => {
     if (!raw) throw new Error('expected a state file')
     const state = JSON.parse(raw)
 
-    // Four finished rounds before the prompt, none of them kept back by the
-    // newest-three rule, and no card in the history yet.
+    // Four rounds of a task that is over, the newest three kept, and no card in
+    // the history yet.
     expect(state.seen.plan.total).toBe(100_000)
     expect(state.seen.plan.rounds).toBe(4)
     expect(state.seen.plan.closed).toBe(4)

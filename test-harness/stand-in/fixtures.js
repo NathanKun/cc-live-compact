@@ -4,7 +4,8 @@
 // Two registries, as the host has: the hooks the module under test registers
 // (`turn.complete`, `session.compact`) and the calls the engine beneath it
 // answers (`session.messages`, `fs.read`, `command.run`, …). A call on `$` is
-// offered to the hooks first, then to the engine.
+// offered to the hooks whose matcher fits, in the order they were registered,
+// then to the engine.
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 
@@ -25,7 +26,23 @@ function unwrap(result) {
   return result
 }
 
-export async function fixture() {
+/** Whether every key a hook narrows on holds the value the event carries. */
+function fits(matcher, e) {
+  return Object.entries(matcher ?? {}).every(([key, value]) => e?.[key] === value)
+}
+
+/** The hooks of an event that streams are generators, and so is what they call. */
+const STREAMING = new Set(['turn.step'])
+
+/** What the plugin's manifest gives a field nobody set. */
+async function defaultsOf(root) {
+  const { readFile } = await import('node:fs/promises')
+  const manifest = JSON.parse(await readFile(path.join(root, '.claude-plugin/plugin.json'), 'utf8'))
+  const fields = Object.entries(manifest.userConfig ?? {})
+  return Object.fromEntries(fields.filter(([, field]) => 'default' in field).map(([key, field]) => [key, field.default]))
+}
+
+export async function fixture({ options = {} } = {}) {
   const hooks = new Map()
   const engine = new Map()
 
@@ -35,18 +52,28 @@ export async function fixture() {
       get(_, first) {
         if (typeof first !== 'string') return undefined
         const direct = (event) => {
-          const handler = hooks.get(event) ?? engine.get(event)
-          if (!handler) return undefined
-          // `next` hands the event on to whoever sits beneath the mod: the
-          // engine's own handler for that event, when the test installed one.
-          const next = async (e) => {
-            const below = engine.get(event)
+          const registered = hooks.get(event) ?? []
+          const below = engine.get(event)
+          if (registered.length === 0 && !below) return undefined
+
+          if (STREAMING.has(event)) {
+            const run = (index, e) => {
+              const hook = registered.slice(index).find(({ matcher }) => fits(matcher, e))
+              if (!hook) return below($, e)
+              return hook.handler($, e, (passed) => run(registered.indexOf(hook) + 1, passed))
+            }
+            return (...args) => run(0, eventArg(event, args))
+          }
+
+          // `next` hands the event on to whoever sits beneath: the module's
+          // later hooks, then the engine's own handler, when the test has one.
+          const run = async (index, e) => {
+            const hook = registered.slice(index).find(({ matcher }) => fits(matcher, e))
+            if (hook) return unwrap(await hook.handler($, e, (passed) => run(registered.indexOf(hook) + 1, passed)))
             if (!below) return e
             return unwrap(await below($, e, async (x) => x))
           }
-          return async (...args) => {
-            return unwrap(await handler($, eventArg(event, args), next))
-          }
+          return (...args) => run(0, eventArg(event, args))
         }
         const found = direct(first)
         if (found) return found
@@ -63,8 +90,10 @@ export async function fixture() {
     },
   )
 
-  const hookOn = (event, optionsOrHandler, maybeHandler) => {
-    hooks.set(event, typeof optionsOrHandler === 'function' ? optionsOrHandler : maybeHandler)
+  const hookOn = (event, matcherOrHandler, maybeHandler) => {
+    const bare = typeof matcherOrHandler === 'function'
+    const hook = { matcher: bare ? undefined : matcherOrHandler, handler: bare ? matcherOrHandler : maybeHandler }
+    hooks.set(event, [...(hooks.get(event) ?? []), hook])
   }
   const engineOn = (event, optionsOrHandler, maybeHandler) => {
     engine.set(event, typeof optionsOrHandler === 'function' ? optionsOrHandler : maybeHandler)
@@ -72,7 +101,8 @@ export async function fixture() {
 
   const modulePath = pathToFileURL(path.resolve(process.cwd(), 'register.ts')).href
   const mod = await import(modulePath)
-  mod.register(hookOn, {})
+  // The host fills in the manifest's defaults before the module sees them.
+  mod.register(hookOn, { ...(await defaultsOf(path.resolve(process.cwd(), '..'))), ...options })
 
   return { $, on: engineOn, hooks, engine }
 }

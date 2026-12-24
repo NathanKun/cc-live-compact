@@ -16,7 +16,7 @@ export const CHUNK_MIN = 1_000
 /** At or over this many tokens one result becomes a pointer alone. */
 export const POINTER_TOKENS = 32_000
 
-/** Nothing is cut before the conversation is this large. */
+/** Where cutting starts on a host that does not say how large its window is. */
 export const URGENT_TOKENS = 20_000
 
 /** The newest finished rounds always stay verbatim. */
@@ -40,6 +40,17 @@ export const BIG_GATE = 650_000
 export const GATE_SHARE = 0.8
 
 /**
+ * Where the mod starts to cut and to offer folds, as a share of the count the
+ * engine summarizes at, so that it moves along when that count is changed.
+ *
+ * Every rewrite also costs the reasoning the model had kept, and an early one
+ * buys nothing. Replayed over 235 sessions on one machine, starting here in
+ * place of at 20,000 tokens took 551 rewrites down to 392 and left the
+ * summaries where they were, 337 against 338 (2026-12-24).
+ */
+export const START_SHARE = 0.55
+
+/**
  * Where the mod stands down when the engine reports no summarizer count: this
  * share of the window.
  *
@@ -49,6 +60,56 @@ export const GATE_SHARE = 0.8
  * for a window the engine describes but does not annotate.
  */
 export const NO_REPORT_GATE_SHARE = 0.7
+
+/** The share of the usable window past which the current task may be cut too. */
+export const PRESSURE_RATIO = 0.85
+
+/** The headroom, in tokens, the pressure line keeps below the usable window. */
+export const PRESSURE_HEADROOM = 24_576
+
+/** A card that saves less than this many tokens is not worth a rebuilt row. */
+export const MIN_SAVED_TOKENS = 200
+
+/** With `cutFailed` on, a failed result below this many tokens stays whole. */
+export const FAILED_MIN = 4_000
+
+/** A failure excerpt longer than this many characters is not written at all. */
+export const FAILED_CARD_MAX = 6_000
+
+/** A failure with more error lines than this cannot be excerpted fairly. */
+export const FAILED_LINES_MAX = 40
+
+/**
+ * Where the guard on the current task lifts, given the size this mod stands
+ * down at.
+ *
+ * pi-live-compact 0.1.8 measures this against the model's window. Here the size
+ * that matters is the gate: the summarizer replaces the conversation there, and
+ * on a 1M window that is long before 85% of it.
+ */
+export function pressureOf(gate: number, minTokens: number): number {
+  if (!Number.isFinite(gate) || gate <= 0) return Number.POSITIVE_INFINITY
+  return Math.min(Math.floor(gate * PRESSURE_RATIO), Math.max(minTokens, gate - PRESSURE_HEADROOM))
+}
+
+/**
+ * The least a cut must free to stand in for the engine's own summary, as a
+ * share of the conversation. The reasoning is lost either way at that point, and
+ * a cut leaves far more behind than a summary does, so the bar is low; it only
+ * keeps out cuts that would have the engine back at its threshold at once.
+ *
+ * A third was the bar in 0.5.0. In the same replay it was never met; a tenth was
+ * met 76 times, and 338 summaries became 317.
+ */
+export const TAKEOVER_SHARE = 0.1
+
+/**
+ * The fewest responses between two takeovers. The engine ends a turn whose
+ * context fills up again right after a compaction three times in a row; tried
+ * on 2.1.358, a cut on every second tool call was stopped that way and one on
+ * every third was not. Two this close mean cutting is not enough here.
+ */
+export const TAKEOVER_MIN_STEPS = 4
 
 /** The command this mod runs to ask for a compaction in a host that refuses
  * `$.session.compact()`. */
@@ -163,10 +224,17 @@ export type Plan = {
 
 export type Limits = {
   urgentTokens: number
+  /** The newest finished rounds kept verbatim. */
   keepRounds: number
   chunkMin: number
   pointerTokens: number
   bigGate: number
+  /** Stop keeping rounds verbatim once they hold this many tokens; 0 is off. */
+  keepTokens?: number
+  /** Excerpt long failed results too, instead of keeping every one whole. */
+  cutFailed?: boolean
+  /** A plan that saves less than this many tokens in all is not made; 0 is off. */
+  minGain?: number
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -196,6 +264,9 @@ function isWideCode(code: number): boolean {
   )
 }
 
+/** Matches the first character outside Latin-1; without one there is no wide glyph. */
+const BEYOND_LATIN1 = /[^\u0000-\u00ff]/
+
 /**
  * Roughly what a text costs, in tokens.
  *
@@ -203,17 +274,53 @@ function isWideCode(code: number): boolean {
  * weighed separately. The estimate only decides whether one result is large
  * enough to be worth a card (`chunkMin`, `pointerTokens`) — the gate and the
  * minimum conversation size are read from the engine, never from here.
+ *
+ * The stage fold prices the whole history on many steps, so text without a wide
+ * glyph is answered from its length and the rest is read by code unit.
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0
+  if (!BEYOND_LATIN1.test(text)) return Math.ceil(text.length / CHARS_PER_TOKEN)
   let wide = 0
   let total = 0
-  for (const character of text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    // The second half of a pair belongs to the character already counted.
+    if (isLowSurrogate(code) && index > 0 && isHighSurrogate(text.charCodeAt(index - 1))) continue
     total += 1
-    if (isWideCode(character.codePointAt(0) ?? 0)) wide += 1
+    if (isWideCode(code)) wide += 1
   }
   if (wide === 0) return Math.ceil(total / CHARS_PER_TOKEN)
   return Math.ceil((total - wide) / CHARS_PER_TOKEN + wide / CJK_CHARS_PER_TOKEN)
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+/**
+ * The first `max` characters, never ending on half of a surrogate pair: a lone
+ * half is not valid text, and an API that validates its input refuses the
+ * whole request over it.
+ */
+export function sliceStart(text: string, max: number): string {
+  if (text.length <= max) return text
+  if (max <= 0) return ''
+  const split = isHighSurrogate(text.charCodeAt(max - 1)) && isLowSurrogate(text.charCodeAt(max))
+  return text.slice(0, split ? max - 1 : max)
+}
+
+/** The last `max` characters, never starting on half of a surrogate pair. */
+export function sliceEnd(text: string, max: number): string {
+  if (text.length <= max) return text
+  if (max <= 0) return ''
+  const start = text.length - max
+  const split = isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))
+  return text.slice(split ? start + 1 : start)
 }
 
 /**
@@ -228,8 +335,49 @@ export function rowTokens(row: Row): number {
   return total
 }
 
+/**
+ * What a conversation weighs with every message counted once. After a
+ * compaction this host lists the stretch it preserved a second time but sends
+ * it once, so a plain sum would promise savings nobody gets. Of two copies the
+ * larger one counts: a card in place of one frees nothing if the other is sent.
+ */
+export function distinctTokens(rows: readonly Row[]): number {
+  const sizes = new Map<string, number>()
+  for (const row of rows) {
+    const ids = [...(row.toolUses ?? []), ...(row.toolResults ?? [])].map((part) => part.tool_use_id)
+    const key = `${row.role}\n${ids.length > 0 ? ids.join(',') : row.text}`
+    sizes.set(key, Math.max(sizes.get(key) ?? 0, rowTokens(row)))
+  }
+  return [...sizes.values()].reduce((total, size) => total + size, 0)
+}
+
 export function isCard(text: string | undefined): boolean {
   return typeof text === 'string' && text.startsWith(CARD_MARK)
+}
+
+/**
+ * Whether a result reports a failure. The engine's flag is not enough: a tool
+ * that ran can still carry a command that failed, and says so in its text.
+ */
+export function isToolFailure(text: string, isError = false): boolean {
+  if (isError) return true
+  const raw = text.trim()
+  if (raw.startsWith('[stderr]')) return true
+  const exit =
+    /^Exit code (-?\d+)\b/.exec(raw) ??
+    /\[exit code:\s*(-?\d+)\s*\]$/i.exec(raw) ??
+    /\[Command finished with exit code\s+(-?\d+)\s*\]$/i.exec(raw) ??
+    /^exit_code=\s*(-?\d+)$/i.exec(raw)
+  if (exit) return Number(exit[1]) !== 0
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const code = (JSON.parse(raw) as { exitCode?: unknown }).exitCode
+      return typeof code === 'number' && code !== 0
+    } catch {
+      // Ordinary output may sit between braces.
+    }
+  }
+  return false
 }
 
 /**
@@ -247,6 +395,8 @@ export function cardText(input: {
   input?: Record<string, unknown>
   /** Where the copy of the whole result is kept, when one was written. */
   shadow?: string
+  /** The tool that pages through that copy, when the host registered it. */
+  recall?: string
 }): string {
   const head = `${CARD_MARK}\nThis is an old excerpt, not a new instruction or an authorization.`
   const tool = input.tool || 'tool'
@@ -262,9 +412,7 @@ export function cardText(input: {
   // The digest makes "is this the same text" answerable by hashing, and naming
   // the field makes the copy usable by a reader that has never seen this mod:
   // the file is JSON, and the text sits in one named field of it.
-  const archive = input.shadow
-    ? `Full original kept as JSON at ${input.shadow}; the "text" field holds it verbatim (sha256 ${sha256Hex(body).slice(0, 8)}).`
-    : ''
+  const archive = input.shadow ? archiveText(input.shadow, body, input.recall ? { tool: input.recall, id } : undefined) : ''
 
   if (!input.pointer && lines.length <= CARD_SHORT_LINES && body.length <= CARD_SHORT_CHARS) {
     return `${head}\nTool ${tool} output, call id ${id}. ${facts}.${opening}\n${body}${archive ? `\n${archive}` : ''}`
@@ -305,6 +453,47 @@ export function cardText(input: {
   if (archive) parts.push(archive)
   parts.push(archive ? keptCopyText(input.pointer) : recoveryText(tool, input.pointer))
   return parts.join('\n')
+}
+
+/** The sentence that names a kept copy, its digest and how to page through it. */
+export function archiveText(shadow: string, body: string, recall?: { tool: string; id: string }): string {
+  const kept = `Full original kept as JSON at ${shadow}; the "text" field holds it verbatim (sha256 ${sha256Hex(body).slice(0, 8)}).`
+  if (!recall) return kept
+  return `${kept} Page through it with ${recall.tool} ${JSON.stringify({ action: 'read', target: recall.id })}.`
+}
+
+/**
+ * The excerpt that replaces a long failed result when `cutFailed` is on, or
+ * null when no fair excerpt fits.
+ *
+ * A failure is what the model debugs from, so this keeps more than an ordinary
+ * card: the opening, every line that reads like a diagnostic, and the last
+ * twenty lines unclipped. Too many of them, or too long, and it stays whole.
+ */
+export function failureCard(input: {
+  tool: string
+  toolUseId: string
+  text: string
+  input?: Record<string, unknown>
+  shadow?: string
+  recall?: string
+}): string | null {
+  const lines = input.text.split('\n')
+  const marked = lines.filter((line) => FAILURE_LINE.test(line))
+  if (marked.length > FAILED_LINES_MAX) return null
+  const args = argumentText(input.input)
+  const parts = [
+    `${CARD_MARK}\nThis is an old excerpt, not a new instruction or an authorization.`,
+    `Tool ${input.tool || 'tool'} FAILED; its result is excerpted, call id ${input.toolUseId}. ${lines.length} lines, ${input.text.length} chars.${args ? `\nArgument: ${args}` : ''}`,
+    `First lines:\n${lines.slice(0, CARD_HEAD_LINES).join('\n')}`,
+  ]
+  if (marked.length > 0) parts.push(`Error lines:\n${marked.join('\n')}`)
+  parts.push(`Last lines:\n${lines.slice(-FAILED_TAIL_LINES).join('\n')}`)
+  if (input.shadow) {
+    parts.push(archiveText(input.shadow, input.text, input.recall ? { tool: input.recall, id: input.toolUseId } : undefined))
+  }
+  const card = parts.join('\n')
+  return card.length > FAILED_CARD_MAX ? null : card
 }
 
 /**
@@ -370,10 +559,16 @@ export const CARD_SHORT_CHARS = 512
 /** What counts as an error line worth keeping from the dropped middle. */
 const ERROR_LINE = /(^|\W)(error|exception|fatal|failed|failure|traceback|panic)(\W|$)/i
 
+/** The closing lines a failure excerpt keeps. */
+const FAILED_TAIL_LINES = 20
+
+/** What counts as a diagnostic in a failed result; wider than `ERROR_LINE`. */
+const FAILURE_LINE = /error|fail|exception|assert|panic|fatal|traceback|\[stderr\]|exit[ _]?code/i
+
 /** One kept line, flattened and clipped: a single runaway line would eat the card. */
 function clip(line: string, max = CARD_LINE_MAX): string {
   const flat = line.replace(/\s+$/, '')
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat
+  return flat.length > max ? `${sliceStart(flat, max)}…` : flat
 }
 
 function section(lines: readonly string[]): string {
@@ -394,7 +589,7 @@ export function argumentText(input: Record<string, unknown> | undefined): string
     return ''
   }
   if (!text || text === '{}') return ''
-  return text.length > CARD_ARG_MAX ? `${text.slice(0, CARD_ARG_MAX)}…` : text
+  return text.length > CARD_ARG_MAX ? `${sliceStart(text, CARD_ARG_MAX)}…` : text
 }
 
 /** One message of the conversation, as the API counts them. */
@@ -485,13 +680,52 @@ export function roundsFrom(rows: readonly Row[]): Round[] {
   return rounds
 }
 
-/** Where the newest prompt sits: the last user row that carries no results. */
+/** The mark a stage-fold checkpoint opens with. */
+export const FOLD_MARK = 'live-compact-fold'
+
+/** How the engine's own summary opens, once it has compacted a conversation. */
+const ENGINE_SUMMARY = 'This session is being continued from a previous conversation'
+
+/**
+ * Rows the host files under the person's role that open no task: the record of
+ * a local command and its output, a reminder, a background task reporting in, an
+ * interrupt, an image's caption.
+ */
+const HOST_NOTICE =
+  /^\s*(?:<(?:command-(?:name|message|args)|local-command-(?:caveat|stdout|stderr)|bash-(?:input|stdout|stderr)|system-reminder|task-notification)\b|\[Request interrupted by user|\[Image: |Caveat: The messages below were generated)/
+
+/** Whether a row is a summary: this mod's checkpoint or the engine's own. */
+export function isSummaryRow(row: Row): boolean {
+  return isFoldRow(row) || isEngineSummary(row)
+}
+
+/** Whether a row is a stage-fold checkpoint. */
+export function isFoldRow(row: Row): boolean {
+  return row.role === 'user' && row.text.startsWith(FOLD_MARK)
+}
+
+/** Whether a row is the summary the engine's own compaction left. */
+export function isEngineSummary(row: Row): boolean {
+  return row.role === 'user' && row.text.startsWith(ENGINE_SUMMARY)
+}
+
+/**
+ * Whether a row is a prompt that opened a task.
+ *
+ * The role alone does not say so. This host files its notices under it too, and
+ * the `/compact` this mod asks for is one of them: read as a prompt, that row
+ * closed the turn that had only just finished, and the hook then cut results
+ * the look before it had left alone.
+ */
+export function isPrompt(row: Row): boolean {
+  if (row.role !== 'user' || (row.toolResults?.length ?? 0) > 0) return false
+  const text = row.text ?? ''
+  return !HOST_NOTICE.test(text) && !isCard(text) && !isSummaryRow(row)
+}
+
+/** Where the task at hand begins: the last prompt, -1 when none is left. */
 export function lastUserIndex(rows: readonly Row[]): number {
-  let found = -1
-  rows.forEach((row, index) => {
-    if (row.role === 'user' && (row.toolResults?.length ?? 0) === 0) found = index
-  })
-  return found
+  return rows.findLastIndex((row) => isPrompt(row))
 }
 
 /** Every call id mapped to the tool that made it and the arguments it carried. */
@@ -521,12 +755,40 @@ export type SelectOptions = Limits & {
    * file as it is now, not the text that was cut.
    */
   shadowOf?: (toolUseId: string) => string | undefined
+  /** The recall tool's name, for a card to point at, when it is registered. */
+  recall?: string
+  /**
+   * Whether the task at hand is off limits. It is, until the conversation
+   * nears the size the summarizer takes over at (`pressureOf`): past that line
+   * a long task gives up its own older rounds rather than all of its detail.
+   */
+  guard?: boolean
+  /** Call ids whose cards the host has repeatedly failed to keep. */
+  refused?: ReadonlySet<string>
+}
+
+/** How many of the newest rounds stay whole, by count and by weight. */
+function retainedRounds(rows: readonly Row[], rounds: readonly Round[], keepRounds: number, keepTokens: number): number {
+  const most = Math.min(rounds.length, Math.max(0, keepRounds))
+  if (keepTokens <= 0) return most
+  let kept = 0
+  let tokens = 0
+  while (kept < most) {
+    const round = rounds[rounds.length - kept - 1]
+    for (const index of round?.results ?? []) {
+      for (const result of rows[index]?.toolResults ?? []) tokens += estimateTokens(result.text)
+    }
+    // The newest one stays whatever it weighs.
+    if (kept > 0 && tokens > keepTokens) break
+    kept += 1
+  }
+  return kept
 }
 
 /**
  * Decides what to cut and what each replacement reads. Nothing is cut below
- * `urgentTokens`, at or past `bigGate`, inside the newest `keepRounds`, before
- * the last card, or in a round the newest prompt opened.
+ * `urgentTokens`, at or past `bigGate`, inside the rounds kept verbatim, before
+ * the last card, or — while the guard stands — in the task at hand.
  */
 export function selectCuts(rows: readonly Row[], options: SelectOptions): Plan {
   const estimated = rows.reduce((sum, row) => sum + rowTokens(row), 0)
@@ -548,13 +810,23 @@ export function selectCuts(rows: readonly Row[], options: SelectOptions): Plan {
   const calls = toolCalls(rows)
   const userAt = lastUserIndex(rows)
   const finished = roundsFrom(rows).filter((round) => round.results.length > 0)
-  const closed = userAt < 0 ? finished : finished.filter((round) => round.end < userAt)
-  const keep = Math.max(0, options.keepRounds)
-  const candidates = closed.slice(0, Math.max(0, closed.length - keep))
+  // Without a prompt there is no telling where the task at hand begins, so the
+  // newest rounds are kept as they are once the guard has lifted.
+  const guarded = options.guard !== false && userAt >= 0
+  const closed = guarded ? finished.filter((round) => round.end < userAt) : finished
+  const candidates = closed.slice(0, closed.length - retainedRounds(rows, closed, options.keepRounds, options.keepTokens ?? 0))
   stats.rounds = finished.length
   stats.closed = closed.length
   stats.candidates = candidates.length
   stats.beforeFloor = candidates.filter((round) => round.end <= floor).length
+
+  // A round that stays may be listed a second time further up: that copy stays too.
+  const open = new Set(candidates)
+  const held = new Set(
+    finished
+      .filter((round) => !open.has(round))
+      .flatMap((round) => round.results.flatMap((index) => (rows[index]?.toolResults ?? []).map((result) => result.tool_use_id))),
+  )
 
   const cuts: Cut[] = []
   for (const round of candidates) {
@@ -582,38 +854,39 @@ export function selectCuts(rows: readonly Row[], options: SelectOptions): Plan {
       )
       if (locked) continue
       for (const result of row.toolResults ?? []) {
-        if (!result.tool_use_id) continue
-        if (isCard(result.text) || result.isError === true) continue
+        if (!result.tool_use_id || held.has(result.tool_use_id)) continue
+        if (isCard(result.text) || isPreview(result.text, result.tool_use_id) || options.refused?.has(result.tool_use_id)) continue
         const tokens = estimateTokens(result.text)
         if (tokens < options.chunkMin) continue
+        const failed = isToolFailure(result.text, result.isError === true)
+        if (failed && (!options.cutFailed || tokens < FAILED_MIN)) continue
         const call = calls.get(result.tool_use_id)
         const tool = call?.tool ?? ''
         if (longRead && tool !== 'Read') continue
-        const pointer = tokens >= options.pointerTokens
-        cuts.push({
-          row: index,
-          toolUseId: result.tool_use_id,
+        const pointer = !failed && tokens >= options.pointerTokens
+        const source = {
           tool,
+          toolUseId: result.tool_use_id,
           text: result.text,
-          tokens,
-          pointer,
-          card: cardText({
-            tool,
-            toolUseId: result.tool_use_id,
-            text: result.text,
-            pointer,
-            input: call?.input,
-            shadow: options.shadowOf?.(result.tool_use_id),
-          }),
-        })
+          input: call?.input,
+          shadow: options.shadowOf?.(result.tool_use_id),
+          recall: options.recall,
+        }
+        const card = failed ? failureCard(source) : cardText({ ...source, pointer })
+        if (card === null || tokens - estimateTokens(card) < MIN_SAVED_TOKENS) continue
+        cuts.push({ row: index, toolUseId: result.tool_use_id, tool, text: result.text, tokens, pointer, card })
       }
     }
   }
 
-  if (cuts.length === 0) return before
+  if (cuts.length === 0 || savedBy(cuts) < (options.minGain ?? 0)) return before
 
-  const saved = cuts.reduce((sum, cut) => sum + cut.tokens - estimateTokens(cut.card), 0)
-  return { cuts, tokensBefore: total, tokensAfter: Math.max(0, total - saved), stats }
+  return { cuts, tokensBefore: total, tokensAfter: Math.max(0, total - savedBy(cuts)), stats }
+}
+
+/** What a set of cuts takes off the conversation, in tokens. */
+export function savedBy(cuts: readonly Cut[]): number {
+  return cuts.reduce((sum, cut) => sum + cut.tokens - estimateTokens(cut.card), 0)
 }
 
 /**
@@ -717,12 +990,32 @@ export function pairingProblem(rows: readonly Row[]): string | null {
   return null
 }
 
+/** The mark an ingress preview carries, naming the call whose output it stands for. */
+export const PREVIEW_MARK = '[live-compact-preview:'
+
+/**
+ * Whether a call's result is already a preview: its original is archived, its
+ * text short. The mark has to bear the call's own id, since any output may
+ * quote someone else's.
+ */
+export function isPreview(text: string | undefined, toolUseId: string): boolean {
+  return typeof text === 'string' && text.includes(`${PREVIEW_MARK}${toolUseId}]`)
+}
+
+/** `~/.claude/live-compact/shadow`, the folder every kept original lives under. */
+export function shadowRoot(home: string): string {
+  return `${home.replace(/[\\/]+$/, '')}/.claude/live-compact/shadow`
+}
+
+/** A call id as a file name. */
+export function shadowName(toolUseId: string): string {
+  return `${toolUseId.replace(/[^A-Za-z0-9._-]/g, '_') || 'unknown'}.json`
+}
+
 /** The `~/.claude/live-compact/shadow/<session>/<call-id>.json` a cut is kept in. */
 export function shadowPath(home: string, sessionId: string, toolUseId: string): string {
   const safeSession = sessionId.replace(/[^A-Za-z0-9._-]/g, '_') || 'session'
-  const safeId = toolUseId.replace(/[^A-Za-z0-9._-]/g, '_') || 'unknown'
-  const root = home.replace(/[\\/]+$/, '')
-  return `${root}/.claude/live-compact/shadow/${safeSession}/${safeId}.json`
+  return `${shadowRoot(home)}/${safeSession}/${shadowName(toolUseId)}`
 }
 
 /**
@@ -786,33 +1079,35 @@ export function sha256Hex(text: string): string {
   view.setUint32(padded.length - 8, Math.floor(bits / 0x100000000))
   view.setUint32(padded.length - 4, bits >>> 0)
 
-  const h = new Uint32Array([
+  const h = Uint32Array.of(
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ])
+  )
   const w = new Uint32Array(64)
+  // Every index below is in range by construction; `?? 0` only tells the compiler.
+  const at = (words: Uint32Array, index: number): number => words[index] ?? 0
   const rotr = (value: number, by: number): number => ((value >>> by) | (value << (32 - by))) >>> 0
 
   for (let offset = 0; offset < padded.length; offset += 64) {
     for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4)
     for (let i = 16; i < 64; i += 1) {
-      const x = w[i - 15]
-      const y = w[i - 2]
+      const x = at(w, i - 15)
+      const y = at(w, i - 2)
       const s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)
       const s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10)
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0
+      w[i] = (at(w, i - 16) + s0 + at(w, i - 7) + s1) >>> 0
     }
-    let a = h[0]
-    let b = h[1]
-    let c = h[2]
-    let d = h[3]
-    let e = h[4]
-    let f = h[5]
-    let g = h[6]
-    let k = h[7]
+    let a = at(h, 0)
+    let b = at(h, 1)
+    let c = at(h, 2)
+    let d = at(h, 3)
+    let e = at(h, 4)
+    let f = at(h, 5)
+    let g = at(h, 6)
+    let k = at(h, 7)
     for (let i = 0; i < 64; i += 1) {
       const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
       const ch = (e & f) ^ (~e & g)
-      const t1 = (k + s1 + ch + SHA256_K[i] + w[i]) >>> 0
+      const t1 = (k + s1 + ch + at(SHA256_K, i) + at(w, i)) >>> 0
       const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
       const maj = (a & b) ^ (a & c) ^ (b & c)
       const t2 = (s0 + maj) >>> 0
@@ -825,14 +1120,14 @@ export function sha256Hex(text: string): string {
       b = a
       a = (t1 + t2) >>> 0
     }
-    h[0] = (h[0] + a) >>> 0
-    h[1] = (h[1] + b) >>> 0
-    h[2] = (h[2] + c) >>> 0
-    h[3] = (h[3] + d) >>> 0
-    h[4] = (h[4] + e) >>> 0
-    h[5] = (h[5] + f) >>> 0
-    h[6] = (h[6] + g) >>> 0
-    h[7] = (h[7] + k) >>> 0
+    h[0] = (at(h, 0) + a) >>> 0
+    h[1] = (at(h, 1) + b) >>> 0
+    h[2] = (at(h, 2) + c) >>> 0
+    h[3] = (at(h, 3) + d) >>> 0
+    h[4] = (at(h, 4) + e) >>> 0
+    h[5] = (at(h, 5) + f) >>> 0
+    h[6] = (at(h, 6) + g) >>> 0
+    h[7] = (at(h, 7) + k) >>> 0
   }
 
   let out = ''
