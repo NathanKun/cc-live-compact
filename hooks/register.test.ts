@@ -151,6 +151,30 @@ describe('the cut', () => {
     expect(messages.some((row) => row.text.includes(MARKER))).toBe(false)
   })
 
+  test('a report asked for earlier is not carried forward, a message that mentions it is', async ($, on) => {
+    resetState()
+    engineUnderTest(on)
+    const rows = conversation()
+    rows.splice(
+      5,
+      0,
+      {
+        role: 'user',
+        text: '<command-name>/live-compact</command-name>\n            <command-message>live-compact</command-message>\n            <command-args></command-args>',
+        handle: 'hreport',
+      },
+      { role: 'user', text: 'why does <command-name>/live-compact</command-name> show twice?', handle: 'hasked' },
+    )
+
+    const result = await $.session.compact({ trigger: 'manual', instructions: MARKER, messages: rows as never })
+    if ('skip' in result) throw new Error('expected a compaction')
+    const handles = (result.messages as unknown as { handle?: string }[]).map((row) => row.handle)
+
+    expect(handles).not.toContain('hreport')
+    expect(handles).toContain('hasked')
+    expect(handles.length).toBe(rows.length - 1)
+  })
+
   test('a history that already breaks tool pairing is left alone', async ($, on) => {
     // The state a session arrives in after its transcript was rewritten a few
     // times: a result whose call is gone. A cut cannot repair it, and rewriting

@@ -509,7 +509,7 @@ cat ~/.claude/live-compact/state/<id>.json
 | `sizes.before` / `sizes.after` | tokens of the requests around the last rewrite, as the engine counted them; `watch` holds the first until the second is seen |
 | `policy` | what the fold policy has learned about this session |
 | `model` | what answered the last request; sizes on either side of a change of model are not compared |
-| `cut.before` / `cut.after` | row counts either side of the last cut — equal means the text was replaced in place, one less means the `/compact` row was dropped |
+| `cut.before` / `cut.after` | row counts either side of the last cut — equal means the text was replaced in place, fewer means rows of `/compact` or `/live-compact` were dropped, or stages folded |
 
 The file is written at `turn.complete`, so a reading taken in the middle of a
 turn describes the turn *before* it. A cut can land seconds after a sample, which
@@ -767,6 +767,10 @@ Two things follow from asking this way:
 - Each ask records a `<command-name>/compact</command-name>` row in the
   transcript. A cut drops those rows; they are bookkeeping, not conversation.
 
+Any rewrite also drops earlier `/live-compact` requests, and their reports with
+them. The engine sends the host a copy of what it carries over, so an old report
+used to be printed again after every cut.
+
 ### What the trigger reads
 
 It asks only when it has a reason, and reads the cheapest thing first:
@@ -825,7 +829,7 @@ The engine's own checks, for 0.6.0 on 2.1.357 (2026-12-24):
 
 ```
 claude plugin validate .   →  passes
-claude plugin test .       →  198 pass, 0 fail
+claude plugin test .       →  200 pass, 0 fail
 tsc -p .                   →  clean
 ```
 
@@ -851,7 +855,7 @@ out. The replay found two mistakes the suites had not, both fixed and covered no
 The suites also run with no host and no `claude` on `PATH`:
 
 ```sh
-bash test-harness/run.sh        # → 198 tests, 198 pass, 0 fail
+bash test-harness/run.sh        # → 200 tests, 200 pass, 0 fail
 ```
 
 `test-harness/stand-in/testing.js` supplies the one module the suites import —

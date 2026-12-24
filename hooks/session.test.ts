@@ -301,6 +301,18 @@ describe("in place of the engine's summary", () => {
     expect(messages.at(-1).toolResults[0].text).toBe(big(4_000))
   })
 
+  test('leaves out a report asked for earlier, as every rewrite does', async ($, on) => {
+    resetState()
+    engineUnderTest(on, { tokens: 160_000, threshold: 167_000 })
+    const asked = summary(on)
+    const rows = running(12)
+    rows.unshift({ role: 'user', text: '<command-name>/live-compact</command-name>\n<command-args></command-args>', handle: 'hreport' })
+    const { messages } = await compact($, rows, auto)
+    expect(asked.count).toBe(0)
+    expect(messages.some((row: Row) => row.handle === 'hreport')).toBe(false)
+    expect(messages.length).toBe(rows.length - 1)
+  })
+
   test('is left to the summary when cutting frees less than a tenth', async ($, on) => {
     resetState()
     const disk = new Map<string, string>()

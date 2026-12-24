@@ -2,6 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   applyCuts,
   distinctTokens,
+  isReportRow,
   isTriggerRow,
   lastUserIndex,
   pairingProblem,
@@ -15,6 +16,7 @@ import {
   CHUNK_MIN,
   KEEP_ROUNDS,
   MARKER,
+  REPORT_COMMAND,
   POINTER_TOKENS,
   TAKEOVER_MIN_STEPS,
   TAKEOVER_SHARE,
@@ -429,15 +431,16 @@ async function rewriteHistory(
   if (!enough(kept)) return { refused: 'too few originals could be kept' }
 
   // The `/compact` rows this mod asked for are dropped: they are bookkeeping,
-  // not conversation, and one lands on every cut.
-  const messages = applyCuts(folded.rows, kept).filter((row) => !isTriggerRow(row, MARKER))
+  // not conversation, and one lands on every cut. So are the person's requests
+  // for its report, which would be printed again with each rewrite.
+  const messages = applyCuts(folded.rows, kept).filter((row) => !isTriggerRow(row, MARKER) && !isReportRow(row))
 
   // The list about to be handed back, checked against the same rule the API
   // enforces: a run of cuts that ended in an unanswered call would cost the
   // person the session, not a few tokens, so a cut that cannot be handed back
   // whole is no cut at all.
   //
-  // A cut replaces text in place and drops the trigger rows alone, so the
+  // A cut replaces text in place and drops this mod's own rows alone, so the
   // pairs it hands back are the ones it was given. When the break it came in
   // with was the replay's ordering, the same break on the way out is not a
   // new one — the signature proves nothing was added or removed.
@@ -547,7 +550,7 @@ export const register: Register = (on, options) => {
     }
     try {
       await $.command.register({
-        name: 'live-compact',
+        name: REPORT_COMMAND,
         description: 'What Live Compact took out of this conversation, and what that really came to',
         immediate: true,
       })
@@ -557,7 +560,7 @@ export const register: Register = (on, options) => {
     return result
   })
 
-  on('command.run', { command: 'live-compact' }, async ($) => {
+  on('command.run', { command: REPORT_COMMAND }, async ($) => {
     const [state, reading] = await Promise.all([loadState($), readingOf($)])
     const running = await openSession($, holder, settings)
     running.store(state)

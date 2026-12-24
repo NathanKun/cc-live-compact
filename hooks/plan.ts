@@ -158,6 +158,25 @@ export function isTriggerRow(row: Row, marker: string): boolean {
   return text.includes('<command-name>/compact</command-name>') && text.includes(`<command-args>${marker}`)
 }
 
+/** The command that prints what this mod did. */
+export const REPORT_COMMAND = 'live-compact'
+
+const REPORT_ROW = new RegExp(
+  `^\\s*<command-name>/${REPORT_COMMAND}</command-name>(?:\\s*<command-(message|args)>[^<]*</command-\\1>)*\\s*$`,
+)
+
+/**
+ * Whether a row is the person asking for this mod's report, and nothing else.
+ *
+ * The report itself is no row a hook is shown, but it goes where this one goes.
+ * Carried through a rewrite it is copied, and the engine sends a copy to the
+ * host as a new message: the same report, by then out of date, was printed
+ * again after every cut.
+ */
+export function isReportRow(row: Row): boolean {
+  return row.role === 'user' && REPORT_ROW.test(row.text ?? '')
+}
+
 /** One tool result, as the session hands it over. */
 export type Row = {
   role: 'user' | 'assistant'
