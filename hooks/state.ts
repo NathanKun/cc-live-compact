@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import { CADENCE_FIRST, type PlanStats } from './plan'
-import { homeOf, sessionIdOf } from './host'
+import { homeOf, sessionIdOf, type Fired } from './host'
 import type { PendingFold } from './fold'
 import type { CutBalance, PolicySnapshot } from './policy'
 
@@ -95,6 +95,8 @@ export type State = {
   model?: string
   /** When the last request of the main conversation was answered. */
   lastRequestAt?: number
+  /** Where the engine was seen to summarize, when that was short of its report. */
+  fired?: Fired
   totals?: Totals
 }
 
@@ -164,6 +166,7 @@ export async function loadState($: EngineInterface): Promise<State> {
       watch: countOf(parsed.watch, 0) || undefined,
       sizes,
       lastRequestAt: countOf(parsed.lastRequestAt, 0) || undefined,
+      fired: countOf(parsed.fired?.at, 0) && countOf(parsed.fired?.reported, 0) ? parsed.fired : undefined,
       totals: parsed.totals ? totals : undefined,
     }
   } catch {
@@ -182,12 +185,18 @@ export async function saveState($: EngineInterface, state: State): Promise<void>
   }
 }
 
-/** Reads the state, changes it and writes it back. */
-export async function updateState($: EngineInterface, change: (state: State) => void): Promise<void> {
-  const state = await loadState($)
-  change(state)
-  await saveState($, state)
+/** Reads the state, changes it and writes it back, one change after the other. */
+export function updateState($: EngineInterface, change: (state: State) => void): Promise<void> {
+  const done = updating.then(async () => {
+    const state = await loadState($)
+    change(state)
+    await saveState($, state)
+  })
+  updating = done.catch(() => undefined)
+  return done
 }
+
+let updating: Promise<unknown> = Promise.resolve()
 
 /** How many times a card may fail to land before its result is left alone. */
 const MISSES_MAX = 3

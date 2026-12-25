@@ -339,13 +339,19 @@ export class SessionEstimators {
 // ── When a fold is worth asking for ─────────────────────────────────────────
 
 export type PolicyConfig = {
-  /** The size this mod stands down at: past it the summarizer takes over. */
+  /** The size past which the summarizer takes over. */
   usableWindow: number
+  /**
+   * The size from which finished work is offered whether it has paid or not:
+   * there is still room to write a summary with care, and a single large read
+   * can use up the rest.
+   */
+  earlyFrom?: number
   /** How many times over a fold has to pay for itself. */
   lambda: number
 }
 
-export type FoldMode = 'none' | 'done' | 'active' | 'fold' | 'urgent'
+export type FoldMode = 'none' | 'done' | 'active' | 'fold' | 'early' | 'urgent'
 
 export type Decision = {
   notify: boolean
@@ -381,14 +387,17 @@ type Rent = { done: number; active: number; summary: number; mixed: number }
  * The rule is ski rental. Everything a fold would remove is re-read from the
  * cache on every request, and that is the rent; the fold itself is a price paid
  * once. The notice goes out when the rent already paid reaches the price and
- * the requests still expected would earn it again. One valve sits outside that:
- * the conversation nearing the size the summarizer takes over at.
+ * the requests still expected would earn it again. Two valves sit outside that:
+ * finished work is offered once a turn when the conversation has grown large, and
+ * whatever helps when it nears the size the summarizer takes over at.
  */
 export class PolicyController {
   estimators = new SessionEstimators()
   private rent: Rent = { done: 0, active: 0, summary: 0, mixed: 0 }
   private cooldown = false
   private urgentHeadroom?: number
+  /** Whether this turn has had its early offer. */
+  private early = false
   private activeUnlocked = false
   private foldAuthorized = false
   private foldOnly = false
@@ -406,6 +415,7 @@ export class PolicyController {
 
   onUserTurn(): void {
     this.estimators.stageCalls = 0
+    this.early = false
     this.foldOnly = false
     this.rent.active = 0
     this.activeUnlocked = false
@@ -688,6 +698,10 @@ export class PolicyController {
         takeAll('active')
         if (canPiggyback(allTokens, suffixActive)) addSummaries()
       } else if (foldDue) takeSummaries()
+      else if (!cooling && !this.early && latest >= (this.config.earlyFrom ?? Number.POSITIVE_INFINITY) && netDone >= step) {
+        this.early = true
+        takeDone('early')
+      }
     }
 
     const removableTokens = sum(selected)

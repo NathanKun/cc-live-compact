@@ -49,8 +49,7 @@ function fits(matcher, e) {
   return Object.entries(matcher ?? {}).every(([key, value]) => e?.[key] === value)
 }
 
-const inputTokens = (row) => (row.toolUses ?? []).reduce((sum, use) => sum + estimateTokens(JSON.stringify(use.input ?? {})), 0)
-const weigh = (rows) => rows.reduce((sum, row) => sum + rowTokens(row) + inputTokens(row) + (row.image ? 1_500 : 0), 0)
+const weigh = (rows) => rows.reduce((sum, row) => sum + rowTokens(row) + (row.image ? 1_500 : 0), 0)
 
 /**
  * Plays the scenario once.
@@ -111,13 +110,18 @@ export async function simulate(options, setup) {
     },
     clock: { after: () => undefined },
   }
+  /** A row as the engine sends it. */
   const wire = (row) => ({
-    ...row,
-    content: (row.toolResults ?? []).map((result) => ({
-      type: 'tool_result',
-      tool_use_id: result.tool_use_id,
-      content: [{ type: 'text', text: result.text }, ...(row.image ? [{ type: 'image' }] : [])],
-    })),
+    role: row.role,
+    content: [
+      ...(row.toolResults ?? []).map((result) => ({
+        type: 'tool_result',
+        tool_use_id: result.tool_use_id,
+        content: [{ type: 'text', text: result.text }, ...(row.image ? [{ type: 'image' }] : [])],
+      })),
+      ...(row.text ? [{ type: 'text', text: row.text }] : []),
+      ...(row.toolUses ?? []).map((use) => ({ type: 'tool_use', id: use.tool_use_id, name: use.tool, input: use.input })),
+    ],
   })
 
   /** One request: how much of it the provider's cache serves, and its price. */
@@ -157,7 +161,7 @@ export async function simulate(options, setup) {
     const before = size()
     const summary = handle({ role: 'user', text: `This session is being continued from a previous conversation. ${textOf('web', 9_000)}` })
     let core = false
-    const facts = { options: settings, rows, folds: stateNow().folds ?? [], tokens: requests.at(-1).prompt, since: requests.length - tookOverAt, shadowOf: (id) => shadowPath(HOME, 'demo', id), recall: settings.ingressOffload || settings.stageFold ? CONTEXT_TOOL_NAME : undefined }
+    const facts = { options: settings, host, rows, folds: stateNow().folds ?? [], tokens: requests.at(-1).prompt, since: requests.length - tookOverAt, threshold: host.threshold, shadowOf: (id) => shadowPath(HOME, 'demo', id), recall: CONTEXT_TOOL_NAME }
     const { messages } = await fire('session.compact', { trigger: 'auto', messages: rows }, () => {
       core = true
       return { messages: [summary] }
@@ -274,7 +278,7 @@ export async function simulate(options, setup) {
     asked = null
     await fire('turn.complete', { reason: record.end === 'aborted' ? 'aborted' : 'answer', turnId: `t${index}` }, () => ({}))
     const after = stateNow()
-    const context = { options: settings, host, rows: atEnd, before, after, tokens: requests.at(-1).prompt, end: record.end, asked }
+    const context = { options: settings, host, rows: atEnd, before, after, tokens: requests.at(-1).prompt, end: record.end, asked, shadowOf: (id) => shadowPath(HOME, 'demo', id), recall: CONTEXT_TOOL_NAME }
     record.ending = explainEnd(context)
     record.results = explainResults(context, record.ending)
     record.tokens = { end: requests.at(-1).prompt, next: size() }

@@ -110,6 +110,21 @@ describe('when a fold is asked for', () => {
     expect(decision.urgent).toBe(true)
   })
 
+  test('once a conversation is large its finished work is offered early, once a turn, and the task at hand is not', () => {
+    const policy = new PolicyController({ usableWindow: 300_000, earlyFrom: 240_000, lambda: 1 })
+    const now = Array.from({ length: 20 }, (_, i) => ({ id: `now-${i}`, kind: 'work' as const, tokens: 2_000, complete: true }))
+    const nodes = [...finished(20, 2_000), ...now]
+    expect(policy.decide(nodes, 236_000).notify).toBe(false)
+    const decision = policy.decide(nodes, 241_000)
+    expect(decision.mode).toBe('early')
+    expect(decision.urgent).toBe(false)
+    expect(decision.workIds.length).toBe(20)
+    expect(decision.workIds.some((id) => id.startsWith('now-'))).toBe(false)
+    expect(policy.decide(nodes, 243_000).notify).toBe(false)
+    policy.onUserTurn()
+    expect(policy.decide(nodes, 245_000).mode).toBe('early')
+  })
+
   test('what may not be folded is never offered', () => {
     const nodes = finished(40, 2_000).map((node) => (node.id === 'r7' ? { ...node, complete: false } : node))
     const decision = controller(100_000).decide(nodes, 92_000)

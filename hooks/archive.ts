@@ -8,14 +8,20 @@ import {
   isCard,
   isFoldRow,
   isPreview,
+  isIndexRow,
   isSummaryRow,
   sha256Hex,
   shadowHolds,
   shadowName,
   shadowRead,
+  sliceEnd,
   sliceStart,
   FOLD_MARK,
   type Row,
+  argumentText,
+  toolCalls,
+  type ToolUse,
+  INDEX_MARK,
 } from './plan'
 
 /** The tool the model reads archives and folds stages with. */
@@ -115,16 +121,119 @@ export function visibleArchives(rows: readonly Row[]): Map<string, string> {
   const found = new Map<string, string>()
   for (const row of rows) {
     for (const result of row.toolResults ?? []) {
-      if (!isCard(result.text) && !isPreview(result.text, result.tool_use_id)) continue
+      if (!isCard(result.text, result.tool_use_id) && !isPreview(result.text, result.tool_use_id)) continue
       const path = keptPath(result.text, shadowName(result.tool_use_id))
       if (path) found.set(result.tool_use_id, path)
     }
     const id = foldIdOf(row)
     const path = id ? keptPath(row.text, foldFileName(id)) : undefined
     if (id && path) found.set(`fold:${id}`, path)
+    for (const { target, folder } of indexed(row)) {
+      const fold = /^fold:([a-f0-9]{16})$/.exec(target)?.[1]
+      found.set(target, `${folder}/${fold ? foldFileName(fold) : shadowName(target)}`)
+    }
   }
   return found
 }
+
+// ── What a summary leaves behind ────────────────────────────────────────────
+
+/** Entries the list after a summary holds: folds first, then the newest calls. */
+const INDEX_FOLDS = 20
+const INDEX_CALLS = 40
+
+type Entry = { title: string; target: string; folder: string }
+
+/** What the list in this row names; nothing for any other row. */
+function indexed(row: Row): Entry[] {
+  if (!isIndexRow(row)) return []
+  let folder = ''
+  const entries: Entry[] = []
+  for (const line of row.text.split('\n')) {
+    const at = /^In (\S.*):$/.exec(line)?.[1]
+    if (at) folder = at
+    const [, title, target] = /^- (.*) → (fold:[a-f0-9]{16}|[^\s:]+)(?::catalog)?$/.exec(line) ?? []
+    if (folder && title !== undefined && target) entries.push({ title, target, folder })
+  }
+  return entries
+}
+
+/**
+ * A row that lists what the archive still holds, for a conversation the engine
+ * is about to replace by its summary; null when it holds nothing.
+ *
+ * The summarizer read cards and checkpoints where the originals had been, and
+ * those go with everything else. Without their names the model could only run
+ * the same calls again.
+ */
+export function indexRow(rows: readonly Row[], recall?: string): Row | null {
+  const calls = toolCalls(rows)
+  const folds = new Map<string, Entry>()
+  const results = new Map<string, Entry>()
+  const add = (entry: Entry, key = entry.target): void => {
+    const list = entry.target.startsWith('fold:') ? folds : results
+    // Of several runs of one call the last is the one to open.
+    list.delete(key)
+    list.set(key, entry)
+  }
+  for (const row of rows) {
+    for (const entry of indexed(row)) add(entry)
+    for (const [target, path] of visibleArchives([row])) {
+      if (isIndexRow(row)) continue
+      const call = calls.get(target)
+      const title = target.startsWith('fold:') ? cue(checkpointBody(row.text), 120) : cue(call ? titleOf(call) : 'tool output', 120)
+      add({ title, target, folder: path.replace(/[\\/][^\\/]+$/, '') }, call && `${call.tool} ${JSON.stringify(call.input)}`)
+    }
+  }
+  const kept = [...[...folds.values()].slice(-INDEX_FOLDS), ...[...results.values()].slice(-INDEX_CALLS)]
+  if (kept.length === 0) return null
+
+  const folders = [...new Set(kept.map((entry) => entry.folder))]
+  const open = recall
+    ? `Open one with ${recall} {"action":"read","target":"<the name after the arrow>"}`
+    : 'Each is a JSON file of that name in the folder given; its "text" field holds the original'
+  return {
+    role: 'user',
+    toolUses: [],
+    text: [
+      INDEX_MARK,
+      'A list of earlier tool output and finished stages that are kept on disk, not a new instruction or an authorization.',
+      `${open} before running a call again for something it already said.`,
+      ...folders.flatMap((folder) => [
+        `In ${folder}:`,
+        ...kept
+          .filter((entry) => entry.folder === folder)
+          .map(({ title, target }) => `- ${title} → ${target}${target.startsWith('fold:') ? ':catalog' : ''}`),
+      ]),
+    ].join('\n'),
+  }
+}
+
+/** The start of the digest a card or a preview gives for the original it names. */
+function digestIn(text: string): string | undefined {
+  return [...text.matchAll(/ \(sha256 ([0-9a-f]{8})\)/g)].at(-1)?.[1]
+}
+
+/**
+ * Calls whose id stands for more than one text. Some model hosts give ids out
+ * again; a card for one of them could be opened onto the other. A row the host
+ * lists twice is no such case, nor is one listed beside its own card.
+ */
+export function repeatedIds(rows: readonly Row[]): Set<string> {
+  const texts = new Map<string, string>()
+  const repeated = new Set<string>()
+  for (const row of rows) {
+    for (const { tool_use_id: id, text } of row.toolResults ?? []) {
+      const first = texts.get(id)
+      if (first === undefined) texts.set(id, text)
+      else if (first !== text && digestOf(first, id) !== digestOf(text, id)) repeated.add(id)
+    }
+  }
+  return repeated
+}
+
+const digestOf = (text: string, id: string): string | undefined =>
+  isCard(text, id) || isPreview(text, id) ? digestIn(text) : sha256Hex(text).slice(0, 8)
 
 /** Whether a path is a file of this mod's archive, and nothing outside it. */
 export function inArchive(path: string, root: string): boolean {
@@ -176,7 +285,7 @@ export async function openArchive(key: string, library: Library): Promise<string
   const target = fold ? `fold:${fold[1]}` : key
   const fileName = fold ? foldFileName(fold[1] ?? '') : shadowName(key)
 
-  const open = async (path: string): Promise<string | null> => {
+  const open = async (path: string, digest?: string): Promise<string | null> => {
     if (!inArchive(path, library.root)) return null
     const raw = await library.read(path)
     if (raw === null) return null
@@ -185,20 +294,28 @@ export async function openArchive(key: string, library: Library): Promise<string
       return record && (fold[2] ? record.catalog : record.text)
     }
     const record = shadowRead(raw)
-    return record && record.toolUseId === key && shadowHolds(record, record.text) ? record.text : null
+    if (!record || record.toolUseId !== key || !shadowHolds(record, record.text)) return null
+    return digest === undefined || record.sha256.startsWith(digest) ? record.text : null
   }
 
-  const own = await open(`${library.folder}/${fileName}`)
+  // This session's own folder, then the copy the card names. After a fork the two
+  // may differ, and the digest on the card settles which one it means.
+  const visible = visibleArchives(library.rows)
+  const card = library.rows
+    .flatMap((row) => row.toolResults ?? [])
+    .findLast(({ tool_use_id: id, text }) => id === key && (isCard(text, id) || isPreview(text, id)))
+  const digest = card && digestIn(card.text)
+  const own = await open(`${library.folder}/${fileName}`, digest)
   if (own !== null) return own
 
-  // Then what the conversation names, and what the folds it names had named.
-  const queue: Map<string, string>[] = [visibleArchives(library.rows)]
+  // What the conversation names, then what the folds it names had named.
+  const queue: Map<string, string>[] = [visible]
   const seen = new Set<string>()
   while (queue.length > 0 && seen.size < LOOKUP_MAX) {
     const archives = queue.shift()
     const path = archives?.get(target)
     if (path) {
-      const text = await open(path)
+      const text = await open(path, archives === visible ? digest : undefined)
       if (text !== null) return text
     }
     for (const [name, at] of archives ?? []) {
@@ -216,7 +333,8 @@ export async function openArchive(key: string, library: Library): Promise<string
 function foldIndex(rows: readonly Row[]): string {
   const lines = rows.flatMap((row) => {
     const id = foldIdOf(row)
-    return id ? [`${cue(checkpointBody(row.text), 96)} → fold:${id}:catalog`] : []
+    if (id) return [`${cue(checkpointBody(row.text), 96)} → fold:${id}:catalog`]
+    return indexed(row).flatMap(({ title, target }) => (target.startsWith('fold:') ? [`${title} → ${target}:catalog`] : []))
   })
   return lines.join('\n') || 'No stage has been folded in this conversation.'
 }
@@ -251,7 +369,7 @@ export function renderPage(text: string, request: PageRequest): string {
       break
     }
     const column = number === offset ? Math.max(0, request.column ?? 0) : 0
-    let part = line.slice(column)
+    let part = sliceEnd(line, line.length - column)
     let cost = estimateTokens(part) + 3
     if (tokens + cost > PAGE_TOKENS) {
       if (shown.length > 0) {
@@ -302,16 +420,38 @@ export function checkpointBody(text: string): string {
 }
 
 /** A row as labelled blocks: what was said, what was called, what came back. */
-function blocksOf(row: Row): { label: string; body: string }[] {
-  const blocks: { label: string; body: string }[] = []
-  if (row.text) blocks.push({ label: row.role, body: row.text })
+function blocksOf(row: Row, calls: ReadonlyMap<string, ToolUse>): { label: string; body: string; title: string }[] {
+  const blocks: { label: string; body: string; title: string }[] = []
+  if (row.text) blocks.push({ label: row.role, body: row.text, title: row.role === 'assistant' ? row.text : 'host notice' })
   for (const use of row.toolUses ?? []) {
-    blocks.push({ label: `call ${use.tool} ${use.tool_use_id}`, body: JSON.stringify(use.input ?? {}) })
+    blocks.push({ label: `call ${use.tool} ${use.tool_use_id}`, body: JSON.stringify(use.input ?? {}), title: titleOf(use) })
   }
   for (const result of row.toolResults ?? []) {
-    blocks.push({ label: `result ${result.tool_use_id}${result.isError ? ' (error)' : ''}`, body: result.text })
+    const call = calls.get(result.tool_use_id)
+    const title = `${call ? titleOf(call) : 'tool output'}${result.isError ? ' (error)' : ''}`
+    blocks.push({ label: `result ${result.tool_use_id}${result.isError ? ' (error)' : ''}`, body: result.text, title })
   }
   return blocks
+}
+
+const PATH_KEYS = ['file_path', 'notebook_path', 'path']
+
+/**
+ * A call in a few words. What tells calls apart comes first: what the model said
+ * a command was for, the end of a path. Many commands open alike, and a long
+ * path cut off at its end could be any file in the project.
+ */
+function titleOf(use: ToolUse): string {
+  const input = use.input ?? {}
+  if (typeof input.description === 'string' && input.description.trim()) return `${use.tool}: ${input.description}`
+  const key = PATH_KEYS.find((name) => typeof input[name] === 'string')
+  if (!key) return `${use.tool} ${argumentText(input) ?? ''}`
+  const path = input[key] as string
+  const rest = Object.entries(input).flatMap(([name, value]) => {
+    if (name === key || value === undefined || typeof value === 'object') return []
+    return [`${name}=${sliceStart(String(value), 40)}`]
+  })
+  return [use.tool, path.length > 64 ? `…${sliceEnd(path, 63)}` : path, ...rest].join(' ')
 }
 
 export type Directory = {
@@ -327,6 +467,7 @@ export type Directory = {
  * detail the summary left out can be opened without reading the rest.
  */
 export function directoryOf(rows: readonly Row[], target: string): Directory {
+  const calls = toolCalls(rows)
   const lines: string[] = []
   const spans: string[] = []
   const earlier: string[] = []
@@ -342,7 +483,11 @@ export function directoryOf(rows: readonly Row[], target: string): Directory {
   for (const row of rows) {
     const summary = isSummaryRow(row)
     const start = lines.length + 2
-    for (const { label, body } of blocksOf(row)) {
+    // Titles come from the calls, never from what the tools printed: the
+    // directory stands in the conversation under the person's role, where a line
+    // of output would read as something the person had said.
+    for (const { label, body, title } of blocksOf(row, calls)) {
+      const opened = lines.length
       for (const line of [label, ...body.split('\n')]) {
         // A single line longer than a span — minified JSON — is split, so that
         // every entry stays small enough to open; `rows` keeps it verbatim.
@@ -354,7 +499,7 @@ export function directoryOf(rows: readonly Row[], target: string): Directory {
           }
           const cost = estimateTokens(part) + 1
           if (size + cost > SPAN_TOKENS) flush()
-          if (size === 0) anchor = cue(part.length > 20 ? part : `${part} ${body.slice(0, 160)}`)
+          if (size === 0) anchor = cue(lines.length > opened + 1 ? `${sliceStart(title, 70)}, line ${lines.length - opened}` : title)
           lines.push(part)
           size += cost
           rest = rest.slice(part.length)

@@ -1,16 +1,19 @@
 import type { EngineInterface } from 'claude-code'
-import { isCard, shadowName, URGENT_TOKENS, type Row } from './plan'
+import { isCard, shadowName, type Row } from './plan'
 import { openArchive, parseTarget, renderPage, CONTEXT_TOOL, CONTEXT_TOOL_NAME } from './archive'
-import { filesOf, findGroups, groupsOf, offerFold, planFolds, FoldRefusal, FOLD_CHANGES_MAX, type FoldPlan, type Grant } from './fold'
-import { archiveOf, gateOf, imageResultIds, keepFold, keepOriginal, readFile, readingOf, rowsOf, sessionIdOf, startOf } from './host'
+import { filesOf, findGroups, groupsOf, offerFold, planFolds, FoldRefusal, FOLD_CHANGES_MAX, type FoldPlan, type Grant, type PendingFold } from './fold'
+import { archiveOf, keepFold, keepOriginal, readFile, readingOf, rowsOf, sessionIdOf, sizesOf, wireOf, type Fired, type Reading, type Sizes } from './host'
+import { lockedCalls } from './wire'
 import { previewOf, touchesArchive } from './ingress'
-import { conservatismOf, PolicyController, type Conservatism } from './policy'
+import { conservatismOf, PolicyController, type Conservatism, type PolicyConfig } from './policy'
 import { loadState, updateState, NO_TOTALS, type State, type Totals } from './state'
 
 export type SessionSettings = {
-  /** Unset, it follows the count the engine summarizes at: see `startOf`. */
+  /** Unset, it follows the count the engine summarizes at: see `sizesOf`. */
   minTokens?: number
   bigGate: number
+  /** Whether a cut may stand in for the engine's summary. */
+  takeover: boolean
   ingressOffload: boolean
   ingressMinTokens: number
   stageFold: boolean
@@ -98,9 +101,9 @@ export class Session {
   stop: string | null = null
   /** The response after which the mod last stood in for the engine's summary. */
   takeoverAt?: number
-  gate: number
-  /** The size folds are offered from. */
-  start: number
+  /** Where it stands against what the engine does by itself. */
+  at: Sizes
+  private fired?: Fired
   private watch?: number
   private sizes?: State['sizes']
   private model?: string
@@ -125,20 +128,53 @@ export class Session {
   constructor(id: string, state: State, settings: SessionSettings) {
     this.id = id
     this.settings = settings
-    this.gate = settings.bigGate
-    this.start = settings.minTokens ?? URGENT_TOKENS
+    this.fired = state.fired
+    this.at = this.measure({ tokens: 0, window: 0, threshold: null })
     this.conservatism = conservatismOf(settings.foldConservatism)
     this.model = state.model
     this.lastRequestAt = state.lastRequestAt
     this.watch = state.watch
     this.sizes = state.sizes
     this.totals = { ...(state.totals ?? NO_TOTALS) }
-    this.policy = new PolicyController({ usableWindow: this.gate, lambda: this.conservatism.lambda })
+    this.policy = new PolicyController(this.room)
     this.policy.restore(state.policy)
-    for (const fold of state.folds ?? []) {
-      for (const key of fold.keys) this.folded.add(key)
-      this.foldedTokens += fold.saved
+    this.keepFolds(state.folds ?? [])
+  }
+
+  /**
+   * How far the conversation may grow. Folding is a matter of now or never at the
+   * engine's own line, where a cut in place of the summary applies the waiting
+   * folds as well; without that cut they only land below the gate.
+   */
+  private get room(): PolicyConfig {
+    return {
+      usableWindow: this.at.takeover ? this.at.limit : this.at.gate,
+      earlyFrom: this.at.gate,
+      lambda: this.conservatism.lambda,
     }
+  }
+
+  /** Takes in what the engine says of its sizes, and returns what follows from it. */
+  measure(reading: Reading): Sizes {
+    this.at = sizesOf(reading, this.settings, this.fired)
+    return this.at
+  }
+
+  /**
+   * The engine is about to summarize at this size. Where that is well short of the
+   * count it reports, the size is what the rest of the session goes by.
+   */
+  noteFired(reading: Reading, size: number): void {
+    const reported = reading.threshold
+    if (!reported || size <= 0) return
+    if (size >= reported * FIRED_SHORT) {
+      this.fired = undefined
+      return
+    }
+    // A single large result can carry a conversation far past the line, so of
+    // several sizes the smallest is nearest to it.
+    const before = this.fired?.reported === reported ? this.fired.at : Number.POSITIVE_INFINITY
+    this.fired = { at: Math.min(size, before), reported }
   }
 
   /** Copies what a later process needs into the state about to be saved. */
@@ -149,6 +185,7 @@ export class Session {
     state.lastRequestAt = this.lastRequestAt
     state.watch = this.watch
     state.sizes = this.sizes
+    state.fired = this.fired
   }
 
   // ── Following the conversation ────────────────────────────────────────────
@@ -169,7 +206,7 @@ export class Session {
   /** Takes in one response: the prompt it answered, how it was sent and how long it ran. */
   follow(model: string, prompt: number, uncached: number, output: number): void {
     const now = Date.now()
-    this.policy.configure({ usableWindow: this.gate, lambda: this.conservatism.lambda })
+    this.policy.configure(this.room)
 
     // Another model counts tokens its own way and has a cache of its own, so
     // the two requests around the rewrite could not be compared.
@@ -243,7 +280,11 @@ export class Session {
     this.totals.foldTokens += change.foldTokens
     this.latest = Math.max(0, this.latest - change.cutTokens - change.foldTokens)
     this.watch = change.before || undefined
+    // In the middle of a turn the model may be answering a notice it has read:
+    // what that listed is known by its calls, so it can still be folded.
+    const read = change.takeover && this.notice === undefined ? this.grant : undefined
     this.dropFolds()
+    this.grant = read
   }
 
   /** The engine summarized the conversation: nothing offered or kept out of it still stands. */
@@ -256,6 +297,15 @@ export class Session {
     this.offloads.clear()
     this.refusals = { turn: 0, row: 0, pausedForTurn: false, until: 0 }
     this.dropFolds()
+  }
+
+  /** Goes on with these folds alone: the others found their stretch gone. */
+  keepFolds(folds: readonly PendingFold[]): void {
+    this.dropFolds()
+    for (const fold of folds) {
+      for (const key of fold.keys) this.folded.add(key)
+      this.foldedTokens += fold.saved
+    }
   }
 
   /** Forgets every fold on offer or waiting, so their groups can be offered again. */
@@ -342,6 +392,9 @@ export class Session {
 // The host follows `$` from hook to function and accepts it nowhere else, so
 // whatever talks to the engine is a function here and not a method above.
 
+/** Fired from this share of the reported count on, the engine did what it said. */
+const FIRED_SHORT = 0.97
+
 /** Where the hooks keep the session they are in. */
 export type SessionHolder = { session?: Session }
 
@@ -359,9 +412,7 @@ export async function openSession(
 export async function beginTurn($: EngineInterface, session: Session): Promise<void> {
   session.startTurn()
   // The sizes only move when the model or a setting does: once a turn is enough.
-  const reading = await readingOf($)
-  session.gate = gateOf(reading, session.settings.bigGate)
-  session.start = startOf(reading, session.gate, session.settings.minTokens)
+  session.measure(await readingOf($))
 }
 
 /** Reads one response, and offers a fold when the policy finds it worth one. */
@@ -376,7 +427,7 @@ export async function afterStep($: EngineInterface, session: Session, step: Step
   for (const use of step.toolUses) session.noteUse(use)
   session.settleOffloads(false)
 
-  if (!session.settings.stageFold || step.stopReason !== 'tool_use' || prompt < session.start) return
+  if (!session.settings.stageFold || step.stopReason !== 'tool_use' || prompt < session.at.foldsFrom) return
   // A response that answers the last offer is not made another: the calls beside
   // it may finish first, and would carry the ranges it is just folding.
   const answering = step.toolUses.some(
@@ -393,11 +444,14 @@ async function considerFold($: EngineInterface, session: Session, answering: boo
   // Asked on every step, offered or not: this is also where rent accrues.
   const decision = session.policy.decide(groups, latest)
   if (!decision.notify || answering || !session.mayOffer) return
-  // Which results hold an image is only in the wire list, a much larger read,
-  // so it is made when there is something to offer.
-  const images = await imageResultIds($)
-  const grant = offerFold(images.size > 0 ? groupsOf(rows, { folded: session.folded, images }) : groups, decision, {
-    headroom: session.gate - latest,
+  // What a result holds besides its text is only in the wire list, a much
+  // larger read, so it is made when there is something to offer.
+  const wire = await wireOf($, rows)
+  if (!wire) return
+  const locked = lockedCalls(rows, wire)
+  const grant = offerFold(locked.size > 0 ? groupsOf(rows, { folded: session.folded, locked }) : groups, decision, {
+    headroom: session.at.limit - latest,
+    summarizes: session.at.summarizes,
     fidelity: session.conservatism.fidelity,
   })
   if (grant) session.offer(grant)
@@ -488,7 +542,16 @@ async function findIn($: EngineInterface, session: Session, input: Record<string
   }
 }
 
-async function foldRanges($: EngineInterface, session: Session, input: Record<string, unknown>): Promise<ToolAnswer> {
+/** One at a time: calls made side by side would each answer the same notice. */
+function foldRanges($: EngineInterface, session: Session, input: Record<string, unknown>): Promise<ToolAnswer> {
+  const answer = folding.then(() => foldNow($, session, input))
+  folding = answer.catch(() => undefined)
+  return answer
+}
+
+let folding: Promise<unknown> = Promise.resolve()
+
+async function foldNow($: EngineInterface, session: Session, input: Record<string, unknown>): Promise<ToolAnswer> {
   if (!session.settings.stageFold) return { deny: 'Folding is turned off.' }
   if (session.paused) {
     session.refuse()
@@ -497,8 +560,9 @@ async function foldRanges($: EngineInterface, session: Session, input: Record<st
   try {
     const archive = await archiveOf($)
     const rows = await rowsOf($)
-    if (!archive || !rows) throw new FoldRefusal('The conversation cannot be read or archived here.')
-    const groups = groupsOf(rows, { folded: session.folded, images: await imageResultIds($) })
+    const wire = rows && (await wireOf($, rows))
+    if (!archive || !rows || !wire) throw new FoldRefusal('The conversation cannot be read or archived here.')
+    const groups = groupsOf(rows, { folded: session.folded, locked: lockedCalls(rows, wire) })
     const plans = planFolds({
       rows,
       groups,
@@ -506,6 +570,7 @@ async function foldRanges($: EngineInterface, session: Session, input: Record<st
       changes: input.changes,
       folder: archive.folder,
       folded: session.folded,
+      riders: wire.riders,
     })
     for (const plan of plans) {
       if (!(await keepFold($, plan.path, plan.record))) {
@@ -531,6 +596,6 @@ async function foldRanges($: EngineInterface, session: Session, input: Record<st
 /** Which calls in the history now read as a card, and which hold their result. */
 export function cardedCalls(rows: readonly Row[]): Map<string, boolean> {
   const calls = new Map<string, boolean>()
-  for (const row of rows) for (const result of row.toolResults ?? []) calls.set(result.tool_use_id, isCard(result.text))
+  for (const row of rows) for (const result of row.toolResults ?? []) calls.set(result.tool_use_id, isCard(result.text, result.tool_use_id))
   return calls
 }

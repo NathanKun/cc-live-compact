@@ -32,8 +32,8 @@ const SELECTS = [
 const CHECKS = [['ingressOffload', '入站预览'], ['localCut', '裁剪旧结果'], ['takeover', '接管整体摘要'], ['stageFold', '阶段折叠'], ['cutFailed', '长失败也裁'], ['answersNotices', '模型会响应折叠提示']]
 
 const FATES = {
-  cut: '裁成卡片', folded: '折叠归档', ready: '够格，但没动手', active: '当前任务', recent: '最近几轮', small: '太小', failed: '失败输出', image: '带图片',
-  floor: '在旧卡片之前', beside: '同轮有长 Read', preview: '已是预览', card: '已是卡片', off: '裁剪已关',
+  cut: '裁成卡片', folded: '折叠归档', ready: '够格，但没动手', enough: '够格，但地方已够', active: '当前任务', recent: '最近几轮', small: '太小', failed: '失败输出', image: '带图片',
+  floor: '在旧卡片之前', preview: '已是预览', card: '已是卡片', off: '裁剪已关',
 }
 
 export async function mount(app, manifest) {
@@ -134,7 +134,7 @@ function chart(run, bare, at, select) {
   for (let tick = 0; tick <= ceiling; tick += ceiling > 250_000 ? 100_000 : 50_000) {
     svg.append(draw('line', { x1: left, x2: W - right, y1: y(tick), y2: y(tick), stroke: 'var(--line)' }), draw('text', { x: left - 8, y: y(tick) + 4, 'text-anchor': 'end' }, tick ? short(tick) : '0'))
   }
-  for (const [tokens, name] of [[limits.engine, '引擎整体摘要'], [limits.gate, '停手线'], [limits.pressure, '压力线']]) {
+  for (const [tokens, name] of [[limits.engine, '引擎整体摘要'], [limits.min, '开始裁剪'], ...(Number.isFinite(limits.stop) ? [[limits.stop, '停手线']] : []), ...(limits.spares ? [] : [[limits.pressure, '压力线']])]) {
     svg.append(draw('line', { x1: left, x2: W - right, y1: y(tokens), y2: y(tokens), stroke: 'var(--soft)', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }), draw('text', { x: left + 6, y: y(tokens) - 4 }, `${name} ${number(tokens)}`))
   }
   run.turns.forEach((_, index) => svg.append(draw('text', { x: starts[index] + widthOf(index) / 2, y: H - 7, 'text-anchor': 'middle' }, String(index + 1))))
@@ -230,7 +230,8 @@ function arrivals(turn) {
     if (notice) {
       const { ledger } = notice
       const why = {
-        urgent: ledger.headroom < 0 ? `已经超过停手线 ${number(-ledger.headroom)}` : `离停手线只剩 ${number(ledger.headroom)}，不到刹车距离 ${number(ledger.margin)}`,
+        urgent: ledger.headroom < 0 ? `已经超过折叠的最后期限 ${number(-ledger.headroom)}` : `离折叠的最后期限只剩 ${number(ledger.headroom)}，不到刹车距离 ${number(ledger.margin)}`,
+        early: '对话已经很长（过了摘要线的八成），趁还有余地先折叠已完成的任务，手头的任务不动',
         done: `继续带着旧任务已多花 ${number(ledger.paid)}，超过折叠的价钱 ${number(ledger.price)}`,
       }[notice.mode] ?? '继续带着旧内容已不划算'
       const answer = notice.answered ? '模型照做了' : '模型没有理会，继续干活'
@@ -285,21 +286,21 @@ function foldReasons(run) {
   const notices = run.turns.flatMap((turn) => turn.notices)
   const ledgers = run.turns.flatMap((turn) => turn.steps.flatMap((step) => (step.ledger?.price ? [step.ledger.paid / step.ledger.price] : [])))
   if (ledgers.length === 0) return '这次运行没有算折叠账本。'
-  const names = { urgent: '快到停手线', done: '账本到期' }
+  const names = { early: '对话已经很长', urgent: '快到折叠的最后期限', done: '账本到期' }
   const seen = [...new Set(notices.map((notice) => names[notice.mode] ?? '账本到期'))]
   return `这次运行里，折叠提示${seen.length ? `的原因是：${seen.join('、')}` : '没有出现'}。“划算才折”的账本最高走到 ${Math.floor(100 * Math.max(...ledgers))}%。`
 }
 
 function rulesView(run) {
-  const { min, pressure, gate, engine } = run.gates
+  const { min, foldsFrom, pressure, spares, gate, stop, engine } = run.gates
   const list = (title, yes, no) => el('div', {}, el('h3', {}, title), el('ul', {}, yes.map((line) => el('li', { 'data-mark': '✓' }, line)), no.map((line) => el('li', { 'data-mark': '✕' }, line))))
   return [
     el('h2', {}, '全部条件一览（数字随上面的窗口设置变化）'),
     el('div', { class: 'rules' },
       list('预览：结果到达时（默认关闭）', ['普通输出超过约 1,300 token（经常被翻回原文时，门槛会自动调高）', '读文件类（Read、WebFetch、cat、sed -n）超过 12,000', '失败输出超过 8,000'], ['编辑结果、待办清单、其他代理的报告、归档读回的内容', '子代理里的一切', '原文没能存好']),
-      list('裁剪：回合结束时', [`上下文在 ${number(min)} 到 ${number(gate)} 之间`, '属于更早的任务，单个不小于 1,000 token', `超过压力线 ${number(pressure)} 后，当前任务也可裁`, '最近 3 轮一直保留（可改）', '两次裁剪之间隔一轮'], ['失败输出、带图片的结果、已有的卡片和预览', '排在上一张卡片之前的结果', '回合被打断、回复被截断、引擎刚摘要过']),
-      list(`接管：引擎要在 ${number(engine)} 做整体摘要时`, ['回合进行到一半也会接手，当前任务的旧结果也可裁', '裁剪加待生效的折叠，至少能腾出 10%', '模型还没读到的最新结果一定保留'], ['腾不出 10%：放行引擎的摘要', '上次接管后不到 4 次请求又满了：放行', '你自己输入的 /compact、子代理']),
-      list('折叠：过程中提示，结束时生效', [`离停手线 ${number(gate)} 很近（约 1.2 万到 2.4 万，看上下文涨得多快）`, '或者：反复携带旧任务的花费，已经达到折叠它的价钱（所有模型用同一组比例）', `上下文到 ${number(min)} 才开始提示`, '模型写摘要并通过校验，原文先归档'], ['你说的话、没配齐的调用、图片、当前待办', '一轮最多提示 2 次；一轮内被拒 2 次就暂停', `模型不理会：过了 ${number(gate)} 就不再裁，到 ${number(engine)} 再看能否接管`])),
+      list('裁剪：回合结束时', [`上下文到 ${number(min)} 才开始${Number.isFinite(stop) ? `，过了你设的 ${number(stop)} 就停手` : '，之后一直有效'}`, '属于更早的任务，单个不小于 1,000 token', spares ? '当前任务一律不动，要腾地方时交给接管' : `超过压力线 ${number(pressure)} 后，当前任务也可裁`, '最近 3 轮一直保留（可改）', `从最旧的裁起，裁到 ${number(min * 0.55 / 0.7)} 左右就停`, '加起来至少能省下上下文的 3%', '两次裁剪之间隔一轮'], ['失败输出、带图片的结果、网页内容（接管时除外）、已有的卡片和预览', '排在上一张卡片之前的结果（接管时除外）', '回合被打断、回复被截断、引擎刚摘要过']),
+      list(`接管：引擎要在 ${number(engine)} 做整体摘要时`, [`回合进行到一半也会接手，从最旧的结果裁起，裁到原来的 55% 左右就停`, '裁剪加待生效的折叠，至少能腾出 10%', '模型还没读到的最新结果一定保留'], ['腾不出 10%：放行引擎的摘要', '上次接管后不到 4 次请求又满了：放行', '你自己输入的 /compact、子代理']),
+      list('折叠：过程中提示，结束时生效', [`离引擎的整体摘要 ${number(engine)} 很近（关掉接管时：离 ${number(gate)} 很近；约 1.2 万到 2.4 万，看上下文涨得多快）`, `或者：过了 ${number(gate)}（摘要线的八成），每轮提一次，只列已完成的任务`, '或者：反复携带旧任务的花费，已经达到折叠它的价钱（所有模型用同一组比例）', `上下文到 ${number(foldsFrom)} 才开始提示`, '模型写摘要并通过校验，原文先归档'], ['你说的话、没配齐的调用、图片、当前待办', '一轮最多提示 2 次；一轮内被拒 2 次就暂停', `模型不理会：照常裁剪，到 ${number(engine)} 再看能否接管`])),
     el('p', { class: 'soft', style: 'font-size:13px;margin-top:12px' }, foldReasons(run)),
     el('details', { style: 'margin-top:14px' }, el('summary', {}, '模拟里的假设'), el('ul', { class: 'soft', style: 'font-size:13px;margin-top:6px' }, [
       '系统提示和工具说明按 36,000 token 算；工具输出是按指定大小生成的假内容。',

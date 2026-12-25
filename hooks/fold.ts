@@ -6,12 +6,18 @@
 import {
   estimateTokens,
   isEngineSummary,
+  isIndexRow,
   isFoldRow,
   isPrompt,
   rowTokens,
   sha256Hex,
   type Row,
   type ToolUse,
+  byteLength,
+  isRefusal,
+  isPersonTool,
+  sliceEnd,
+  sliceStart,
 } from './plan'
 import {
   checkpointBody,
@@ -25,6 +31,7 @@ import {
   SPAN_TOKENS,
 } from './archive'
 import type { FoldRecord } from './archive'
+import { isNoticeRider, mayBePart, type Wire } from './wire'
 import type { Decision, FoldObservation, PolicyNode } from './policy'
 
 /** How many ranges one submission may fold. */
@@ -51,8 +58,8 @@ export type Group = PolicyNode & {
 }
 
 type GroupOptions = {
-  /** Call ids whose result holds an image or a document. */
-  images?: ReadonlySet<string>
+  /** Call ids whose result cannot be rebuilt from its text, a picture for one. */
+  locked?: ReadonlySet<string>
   /** Keys of groups a fold was already accepted for. */
   folded?: ReadonlySet<string>
 }
@@ -84,6 +91,7 @@ export function groupsOf(rows: readonly Row[], options: GroupOptions = {}): Grou
   const groups: Group[] = []
   const occurrences = new Map<string, number>()
   let lastTodo: { group: Group; open: boolean } | undefined
+  let after = ''
 
   for (let index = 0; index < rows.length; ) {
     const first = index
@@ -121,18 +129,33 @@ export function groupsOf(rows: readonly Row[], options: GroupOptions = {}): Grou
       index += 1
       if ((row.toolResults?.length ?? 0) > 0) complete = false
       else if (isFoldRow(row)) kind = 'summary'
-      else if (isEngineSummary(row)) {
+      else if (isEngineSummary(row) || isIndexRow(row)) {
         kind = 'summary'
         complete = false
-      } else kind = isPrompt(row) ? 'user' : 'notice'
+      } else if (isPrompt(row, rows[index])) kind = 'user'
+      // News of a background task that came along with a result now cut: it
+      // belongs to the work around it. What the person typed while the model was
+      // working stays, but ends no task: the turn went on.
+      else kind = isNoticeRider(row.text) ? 'work' : 'notice'
     }
 
     const members = rows.slice(first, index)
-    if (options.images && members.some((member) => member.toolResults?.some((result) => options.images?.has(result.tool_use_id)))) {
-      complete = false
-    }
+    const persons = new Set(uses.filter((use) => isPersonTool(use.tool)).map((use) => use.tool_use_id))
+    const stays = members.some(
+      (member) =>
+        // What the person wrote while allowing a call stands in the row of its result.
+        (member.toolResults?.length && member.text?.trim()) ||
+        member.toolResults?.some(
+          ({ tool_use_id: id, text, isError }) => options.locked?.has(id) || persons.has(id) || isRefusal(text, isError === true),
+        ),
+    )
+    // Never in a summary's words: a picture, and what the person said.
+    if (stays) complete = false
     const call = uses[0]
-    const name = call ? `c:${call.tool_use_id}` : `t:${sha256Hex(`${row.role}\n${row.text}`).slice(0, 16)}`
+    // The same words may stand in several places ("Done."), and a very long list
+    // may lack the first ones: they are told apart by the call before them.
+    const name = call ? `c:${call.tool_use_id}` : `t:${sha256Hex(`${row.role}\n${after}\n${row.text}`).slice(0, 16)}`
+    if (call) after = call.tool_use_id
     const seen = occurrences.get(name) ?? 0
     occurrences.set(name, seen + 1)
     const key = seen === 0 ? name : `${name}~${seen}`
@@ -235,7 +258,7 @@ function checkpointCost(tokens: number): number {
 export function offerFold(
   groups: readonly Group[],
   decision: Decision,
-  context: { headroom: number; fidelity: boolean },
+  context: { headroom: number; fidelity: boolean; summarizes?: boolean },
 ): Grant | null {
   const allowed = new Set([...decision.summaryIds, ...decision.workIds])
   const shown = rangesOf(groups, allowed)
@@ -260,7 +283,7 @@ export function offerFold(
 function renderNotice(
   shown: readonly Range[],
   decision: Decision,
-  context: { headroom: number; fidelity: boolean },
+  context: { headroom: number; fidelity: boolean; summarizes?: boolean },
 ): string {
   const thousands = (tokens: number): number => Math.max(1, Math.round(tokens / 1000))
   const listed = shown.reduce((total, range) => total + range.tokens, 0)
@@ -269,7 +292,7 @@ function renderNotice(
     return `- ${ids} (${tokens} tokens, ${first.kind}${first.title ? `: ${first.title}` : ''})`
   })
   const goal = decision.urgent
-    ? `Only ~${Math.max(0, Math.round(context.headroom / 1000))}K tokens are left before this conversation is summarized as a whole. Fold now.`
+    ? `At most ~${Math.max(0, Math.round(context.headroom / 1000))}K tokens are left before ${context.summarizes === false ? 'the context window is full' : 'this conversation is summarized as a whole'}. Fold now.`
     : decision.foldOnly
       ? 'Merge adjacent summaries within a listed xA..xB range into one that describes the current state.'
       : `Aim to save ~${thousands(Math.min(decision.removableTokens, listed))}K; skip it when you are about to finish or little here is obsolete.`
@@ -305,14 +328,15 @@ export function findGroups(
   grant: Grant | undefined,
 ): { id: string; tokens: number; cue: string }[] {
   const latest = groups.findLastIndex((group) => group.kind === 'user')
+  const listed = listedIds(grant)
   const matches: { id: string; tokens: number; cue: string }[] = []
   for (const [index, group] of groups.entries()) {
     if (!group.complete || group.kind === 'user' || group.kind === 'notice') continue
-    if (index >= latest && !grant?.keys.has(group.id)) continue
+    if (index >= latest && !listed.has(group.key)) continue
     const text = rows.slice(group.first, group.last + 1).map(rowText).join('\n')
     const at = queries.map((query) => text.indexOf(query)).find((found) => found >= 0)
     if (at === undefined) continue
-    matches.push({ id: group.id, tokens: group.tokens, cue: cue(text.slice(Math.max(0, at - 35), at + 90)) })
+    matches.push({ id: listed.get(group.key) ?? group.id, tokens: group.tokens, cue: cue(sliceStart(sliceEnd(text, text.length - Math.max(0, at - 35)), 125)) })
     if (matches.length === 20) break
   }
   return matches
@@ -365,6 +389,9 @@ function changesOf(value: unknown): Change[] {
   })
 }
 
+/** What a summary of a long stage must hold at least; a sentence or two is always enough. */
+const leastSummary = (tokens: number): number => (tokens < 20_000 ? 0 : Math.min(40, Math.floor(tokens / 2_000)))
+
 /** Refuses a submission that leaves out an entry between two it folds. */
 function refuseGaps(listed: readonly string[], used: ReadonlySet<string>): void {
   const at = listed.flatMap((id, index) => (used.has(id) ? [index] : []))
@@ -390,6 +417,9 @@ function refuseTodoRevival(rows: readonly Row[], groups: readonly Group[], gone:
   }
 }
 
+/** The ids a notice gave, by what they stood for. */
+const listedIds = (grant: Grant | undefined): Map<string, string> => new Map([...(grant?.keys ?? [])].map(([id, key]) => [key, id]))
+
 /**
  * Checks a submission against the notice it answers and builds what each range
  * becomes. Nothing is written here: a refusal leaves no trace.
@@ -403,35 +433,60 @@ export function planFolds(input: {
   folder: string
   /** Keys of groups accepted earlier in this turn. */
   folded?: ReadonlySet<string>
+  /** What the engine sent along with a result, by call id: archived with it. */
+  riders?: Wire['riders']
 }): FoldPlan[] {
   const { rows, groups, grant } = input
   const changes = changesOf(input.changes)
   if (!grant) throw new FoldRefusal('There is no open fold notice; folds are accepted only in answer to one.')
 
+  // An id says where a group stood when the notice was written. In a very long
+  // conversation the host lists the newest rows alone, so everything moves up
+  // with each new one: what was listed is found by what it is.
+  const listed = listedIds(grant)
+  const named = (group: Group): string => listed.get(group.key) ?? group.id
+  const place = (id: string): number => {
+    const key = grant.keys.get(id)
+    return groups.findIndex((group) => (key === undefined ? group.id === id : group.key === key))
+  }
+
   const used = new Set<string>()
   const lastPrompt = groups.findLastIndex((group) => group.kind === 'user')
-  const plans = changes.map((change): FoldPlan => {
-    const start = groups.findIndex((group) => group.id === change.start_id)
-    const end = groups.findIndex((group) => group.id === change.end_id)
+  const plans = changes.flatMap((change): FoldPlan | [] => {
+    const end = place(change.end_id)
+    let start = place(change.start_id)
+    if (start < 0 && mayBePart(rows)) {
+      // The oldest rows have dropped off the list since the notice was written.
+      // What is left of the range is folded; the rest stays as it is.
+      const ids = [grant.workIds, grant.summaryIds].find((list) => list.includes(change.start_id)) ?? []
+      if (end < 0 && ids.includes(change.end_id) && changes.length > 1) return []
+      start = ids.slice(ids.indexOf(change.start_id), ids.indexOf(change.end_id) + 1).map(place).find((at) => at >= 0) ?? -1
+    }
     if (start < 0 || end < start) throw new FoldRefusal(`${change.start_id}..${change.end_id} is not a range of the notice.`)
     const span = groups.slice(start, end + 1)
     for (const group of span) {
-      if (used.has(group.id) || input.folded?.has(group.key)) throw new FoldRefusal(`${group.id} is already folded.`)
-      if (!group.complete || grant.keys.get(group.id) !== group.key) {
+      // News that a cut has since given a row of its own was part of what was listed.
+      const news = group.kind === 'work' && !listed.has(group.key) && isNoticeRider(rows[group.first]?.text ?? '')
+      const id = news ? group.key : named(group)
+      if (used.has(id) || input.folded?.has(group.key)) throw new FoldRefusal(`${id} is already folded.`)
+      if (!group.complete || !(news || listed.has(group.key))) {
         throw new FoldRefusal(
-          `${change.start_id}..${change.end_id} takes in ${group.id} (${group.kind}), which the notice does not list; fold separate entries as separate changes.`,
+          `${change.start_id}..${change.end_id} takes in ${id} (${group.kind}), which the notice does not list; fold separate entries as separate changes.`,
         )
       }
-      used.add(group.id)
+      used.add(id)
     }
 
-    const members = rows.slice(span[0]?.first ?? 0, (span.at(-1)?.last ?? -1) + 1)
+    const members = rows.slice(span[0]?.first ?? 0, (span.at(-1)?.last ?? -1) + 1).map((row) => leanRow(row, input.riders))
+    const removedTokens = span.reduce((total, group) => total + group.tokens, 0)
+    if (estimateTokens(change.text) < leastSummary(removedTokens)) {
+      throw new FoldRefusal(`${change.start_id}..${change.end_id} holds ${removedTokens} tokens; a summary this short would lose what was found out. Say what was done, decided and learned.`)
+    }
     const id = sha256Hex(`${input.folder}\n${span.map((group) => group.key).join(',')}\n${change.text}`).slice(0, 16)
     const target = `fold:${id}`
     const path = `${input.folder}/${foldFileName(id)}`
     const directory = directoryOf(members, target)
     const text = checkpointText({ id, summary: change.text, directory: directory.inline, path, transcript: directory.transcript })
-    const removedTokens = span.reduce((total, group) => total + group.tokens, 0)
     const summaryTokens = estimateTokens(text)
     if (removedTokens - summaryTokens < minimumSaving(removedTokens)) {
       throw new FoldRefusal(`${change.start_id}..${change.end_id} would save too little (${removedTokens} → ${summaryTokens} tokens).`)
@@ -447,7 +502,7 @@ export function planFolds(input: {
         sha256: sha256Hex(directory.transcript),
         text: directory.transcript,
         catalog: directory.catalog,
-        rows: members.map(({ handle: _handle, ...row }) => row),
+        rows: members,
         references: directory.references,
       },
       observation: {
@@ -461,11 +516,12 @@ export function planFolds(input: {
     }
   })
 
+  if (plans.length === 0) throw new FoldRefusal('Nothing the notice lists is in reach any more.')
   refuseGaps(grant.summaryIds, used)
   refuseGaps(grant.workIds, used)
-  refuseTodoRevival(rows, groups, (group) => used.has(group.id) || (input.folded?.has(group.key) ?? false))
+  refuseTodoRevival(rows, groups, (group) => used.has(named(group)) || (input.folded?.has(group.key) ?? false))
   for (const plan of plans) {
-    if (JSON.stringify(plan.record).length > RECORD_MAX_BYTES) {
+    if (byteLength(JSON.stringify(plan.record)) > RECORD_MAX_BYTES) {
       throw new FoldRefusal('The range is too large to archive in one piece; fold it in two or more parts.')
     }
   }
@@ -477,10 +533,9 @@ export function planFolds(input: {
  * groups are no longer there, side by side and in order, is left out: the
  * history changed under it, and its rows stay.
  */
-export function applyFolds(rows: readonly Row[], folds: readonly PendingFold[]): { rows: Row[]; applied: string[] } {
+export function applyFolds(rows: readonly Row[], folds: readonly PendingFold[]): AppliedFolds {
   const groups = groupsOf(rows)
-  const replaced = new Map<number, { until: number; fold: PendingFold }>()
-  const applied: string[] = []
+  const spans: { first: number; last: number; fold: PendingFold; ids: Set<string> }[] = []
   for (const fold of folds) {
     const at = groups.findIndex((group) => group.key === fold.keys[0])
     const span = at < 0 ? [] : groups.slice(at, at + fold.keys.length)
@@ -488,22 +543,64 @@ export function applyFolds(rows: readonly Row[], folds: readonly PendingFold[]):
     const last = span.at(-1)
     if (!first || !last || !fold.keys.every((key, index) => span[index]?.key === key)) continue
     if (!span.every((group) => group.complete)) continue
-    replaced.set(first.first, { until: last.last, fold })
-    applied.push(fold.id)
+    spans.push({ first: first.first, last: last.last, fold, ids: new Set(rows.slice(first.first, last.last + 1).flatMap(callIds)) })
   }
-  if (applied.length === 0) return { rows: [...rows], applied }
+
+  const inside = (index: number): boolean => spans.some((span) => index >= span.first && index <= span.last)
+  const gone = new Set(spans.flatMap((span) => [...span.ids]))
+  // The host may list a stretch a second time. That copy goes too; a fold that
+  // would leave one half of a call behind does not land at all.
+  const copies = new Set<number>()
+  for (const [index, row] of rows.entries()) {
+    const ids = callIds(row)
+    if (inside(index) || !ids.some((id) => gone.has(id))) continue
+    if (ids.every((id) => gone.has(id))) copies.add(index)
+    else return applyFolds(rows, folds.filter((fold) => !spans.some((span) => span.fold === fold && ids.some((id) => span.ids.has(id)))))
+  }
 
   const next: Row[] = []
+  const replaced: { row: Row; ids: ReadonlySet<string> }[] = []
   for (let index = 0; index < rows.length; index += 1) {
-    const found = replaced.get(index)
+    const span = spans.find((each) => each.first === index)
     const row = rows[index]
-    if (found) {
-      next.push({ role: 'user', text: found.fold.text, toolUses: [] })
-      index = found.until
-    } else if (row) next.push(row)
+    if (span) {
+      const checkpoint: Row = { role: 'user', text: span.fold.text, toolUses: [] }
+      replaced.push({ row: checkpoint, ids: span.ids })
+      next.push(checkpoint)
+      index = span.last
+    } else if (row && !copies.has(index)) next.push(row)
   }
-  return { rows: next, applied }
+  return { rows: next, applied: spans.map((span) => span.fold.id), replaced }
 }
+
+/** A row as the conversation had it, without what the host keeps for itself: an edit's comes with the whole file. */
+function leanRow(row: Row, riders?: Wire['riders']): Row {
+  return {
+    role: row.role,
+    text: row.text,
+    toolUses: (row.toolUses ?? []).map(({ tool_use_id, tool, input }) => ({ tool_use_id, tool, input })),
+    ...(row.toolResults
+      ? {
+          toolResults: row.toolResults.map(({ tool_use_id, text, isError }) => ({
+            tool_use_id,
+            text: [text, ...(riders?.get(tool_use_id) ?? []).map((rider) => rider.text)].join('\n\n'),
+            isError,
+          })),
+        }
+      : {}),
+  }
+}
+
+export type AppliedFolds = {
+  rows: Row[]
+  /** The folds that took their place. */
+  applied: string[]
+  /** Their checkpoints, and the calls each one stands for. */
+  replaced: { row: Row; ids: ReadonlySet<string> }[]
+}
+
+const callIds = (row: Row): string[] =>
+  [...(row.toolUses ?? []), ...(row.toolResults ?? [])].map((part) => part.tool_use_id)
 
 // ── What a step used ────────────────────────────────────────────────────────
 

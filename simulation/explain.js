@@ -2,11 +2,12 @@
 // in their order, with its own functions and limits, and is then held against
 // what really happened: the simulation stops when the two disagree.
 import {
+  TURN_END_SHARE,
   applyCuts, distinctTokens, estimateTokens, isCard, isPreview, isToolFailure, lastUserIndex, pressureOf, roundsFrom, rowTokens,
   savedBy, selectCuts, toolCalls,
-  BIG_GATE, CHUNK_MIN, POINTER_TOKENS, TAKEOVER_MIN_STEPS, TAKEOVER_SHARE,
+  CHUNK_MIN, POINTER_TOKENS, cutTarget, TAKEOVER_MIN_STEPS, TAKEOVER_ROOM, TAKEOVER_SHARE,
 } from '../hooks/plan'
-import { gateOf, startOf } from '../hooks/host'
+import { sizesOf } from '../hooks/host'
 import { applyFolds } from '../hooks/fold'
 import { isReading, previewOf } from '../hooks/ingress'
 import { foldCost, ingressThreshold, reworkCost, rewritten, POLICY_PRIORS } from '../hooks/policy'
@@ -15,9 +16,10 @@ export const number = (value) => Math.round(value).toLocaleString('en-US')
 
 export function gatesOf(host, options) {
   const reading = { tokens: 0, window: host.window, threshold: host.threshold }
-  const gate = gateOf(reading, BIG_GATE)
-  const min = startOf(reading, gate, options.minTokens)
-  return { min, pressure: pressureOf(gate, min), gate, engine: host.threshold }
+  const stop = options.bigGate ?? Number.POSITIVE_INFINITY
+  const { start: min, gate, foldsFrom, takeover } = sizesOf(reading, { bigGate: stop, minTokens: options.minTokens, takeover: options.takeover !== false })
+  // With the takeover on there is no point at which the end of a turn touches the task at hand.
+  return { min, foldsFrom, pressure: pressureOf(gate, min), spares: takeover, gate, stop, engine: host.threshold }
 }
 
 // ── A result on its way in ──────────────────────────────────────────────────
@@ -68,24 +70,30 @@ export function ledgerOf(controller, before, decision, latest) {
 
 const imagesIn = (rows) => new Set(rows.filter((row) => row.image).flatMap((row) => row.toolResults.map((result) => result.tool_use_id)))
 
+/** Where the cut at the end of a turn has made enough room; folds put in place come on top. */
+const stopOf = ({ options, host, tokens }, folded) => cutTarget({ size: tokens, takeover: false, start: gatesOf(host, options).min, folded })
+const savedIn = (folds, applied) => folds.reduce((sum, fold) => sum + (applied.includes(fold.id) ? fold.saved : 0), 0)
+
 /** The local cut as the plugin would plan it over these rows. */
-function planOf(ctx, rows, images) {
-  const { options, host, tokens } = ctx
-  const { min, pressure } = gatesOf(host, options)
+function planOf(ctx, rows, folded, least = 0) {
+  const { options, host, tokens, shadowOf, recall } = ctx
+  const { min, pressure, spares } = gatesOf(host, options)
   const plan = selectCuts(rows, {
-    urgentTokens: min, chunkMin: CHUNK_MIN, pointerTokens: POINTER_TOKENS, bigGate: BIG_GATE,
-    keepRounds: options.keepRounds, cutFailed: options.cutFailed, minGain: 0,
-    totalTokens: tokens, guard: tokens < pressure, unrebuildable: images,
+    urgentTokens: min, chunkMin: CHUNK_MIN, pointerTokens: POINTER_TOKENS, bigGate: Number.POSITIVE_INFINITY,
+    keepRounds: options.keepRounds, cutFailed: options.cutFailed, minGain: least,
+    totalTokens: tokens, guard: spares || tokens < pressure, unrebuildable: imagesIn(ctx.rows),
+    downTo: stopOf(ctx, folded), shadowOf, recall,
   })
   return options.localCut ? plan.cuts : []
 }
 
 /** Who answers when the engine is about to summarize: the plugin's cut or the engine's summary, and why. */
-export function explainTakeover({ options, rows, folds, tokens, since, after, shadowOf, recall }) {
+export function explainTakeover({ options, host, rows, folds, tokens, since, threshold, after, shadowOf, recall }) {
   const size = tokens + rows.slice(rows.findLastIndex((row) => row.role === 'assistant') + 1).reduce((sum, row) => sum + rowTokens(row), 0)
   const folded = applyFolds(rows, folds)
+  const waiting = savedIn(folds, folded.applied)
   const plan = selectCuts(folded.rows, {
-    urgentTokens: 0, chunkMin: CHUNK_MIN, pointerTokens: POINTER_TOKENS, bigGate: Number.POSITIVE_INFINITY,
+    downTo: cutTarget({ size, takeover: true, start: 0, threshold: host.threshold, folded: waiting }), wholeHistory: true, urgentTokens: 0, chunkMin: CHUNK_MIN, pointerTokens: POINTER_TOKENS, bigGate: Number.POSITIVE_INFINITY,
     keepRounds: Math.max(1, options.keepRounds), cutFailed: options.cutFailed, minGain: 0,
     totalTokens: size, guard: false, unrebuildable: imagesIn(rows), shadowOf, recall,
   })
@@ -95,7 +103,9 @@ export function explainTakeover({ options, rows, folds, tokens, since, after, sh
   const [stands, why] = !options.enabled || !options.takeover ? [false, '接管已关闭']
     : since < TAKEOVER_MIN_STEPS ? [false, `上次接管才过了 ${since} 次请求又满了，说明裁剪不够用`]
       : cuts.length === 0 && folded.applied.length === 0 ? [false, '没有可裁可折的内容']
-        : freed < size * TAKEOVER_SHARE ? [false, `${share}，不到 ${100 * TAKEOVER_SHARE}%`] : [true, `${share}，够 ${100 * TAKEOVER_SHARE}% 了`]
+        : freed < size * TAKEOVER_SHARE ? [false, `${share}，不到 ${100 * TAKEOVER_SHARE}%`]
+          : size - freed >= threshold * TAKEOVER_ROOM ? [false, `${share}，但裁完还剩 ${number(size - freed)}，离摘要线太近，马上又会触发`]
+            : [true, `${share}，够 ${100 * TAKEOVER_SHARE}% 了`]
   if (stands !== (after !== null)) throw new Error(`explanation disagrees on the takeover: ${why}`)
   return { stands, why, cuts: stands ? cuts.length : 0, folds: stands ? folded.applied.length : 0 }
 }
@@ -107,14 +117,14 @@ export function explainEnd(ctx) {
   const folding = folds.reduce((sum, fold) => sum + fold.saved, 0)
   const folded = applyFolds(rows, folds)
   const taken = folded.applied.length
-  const cuts = planOf(ctx, folded.rows)
-  // Images only show in a larger read the plugin makes once it is cutting.
-  const real = planOf(ctx, folded.rows, imagesIn(rows))
-  const pictured = cuts.length - real.length
+  const least = taken > 0 ? 0 : Math.round(tokens * TURN_END_SHARE)
+  const covered = savedIn(folds, folded.applied)
+  const cuts = planOf(ctx, folded.rows, covered, least)
+  const few = cuts.length || !least ? [] : planOf(ctx, folded.rows, covered)
   const waits = before.turns + 1 < before.cadence
   const { balance } = after.seen ?? {}
-  const reach = tokens >= limits.pressure ? `；已过压力线 ${number(limits.pressure)}，当前任务的结果也算在内，只留最近 ${options.keepRounds} 轮` : ''
-  const weighed = options.cutTiming === 'economic' && taken === 0 && tokens < limits.pressure
+  const reach = tokens >= limits.pressure && !limits.spares ? `；已过压力线 ${number(limits.pressure)}，当前任务的结果也算在内，只留最近 ${options.keepRounds} 轮` : ''
+  const weighed = options.cutTiming === 'economic' && taken === 0 && tokens < (limits.spares ? limits.gate : limits.pressure)
 
   const checks = [
     ['插件开着吗', options.enabled, options.enabled ? '开着' : 'enabled 关闭'],
@@ -122,12 +132,12 @@ export function explainEnd(ctx) {
     ['引擎没有刚做过整体摘要', !before.resting, before.resting ? '刚摘要过：剩下的都是新内容，缓存也刚写好，歇一轮' : '没有'],
     ['回复没有被输出上限截断', end !== 'max_tokens', end === 'max_tokens' ? '回复写到一半被截断，马上要续写，先不动它依据的历史' : '没有截断'],
     ['上下文够大', tokens >= limits.min || taken > 0, tokens >= limits.min ? `${number(tokens)}，起点 ${number(limits.min)}` : taken > 0 ? `${number(tokens)}，没到起点 ${number(limits.min)}，但有折叠在等` : `${number(tokens)}，没到起点 ${number(limits.min)}：离整体摘要还远，先不动`],
-    ['还没到停手线', tokens - folding < limits.gate, `${number(tokens)}${folding ? ` − 待生效折叠 ${number(folding)}` : ''}，停手线 ${number(limits.gate)}${tokens - folding >= limits.gate ? `：离引擎的整体摘要不远了，等到 ${number(limits.engine)} 一次处理，免得缓存连断两次` : ''}`],
-    ['有东西可裁或可折', cuts.length > 0 || taken > 0, cuts.length || taken ? [taken && `${taken} 段折叠`, cuts.length && `${real.length} 个旧结果，可省 ${number(savedBy(real))}${pictured > 0 ? `（另有 ${pictured} 个带图片，执行时会排除）` : ''}${reach}`].filter(Boolean).join(' + ') : options.localCut ? '没有够格的旧结果，原因见下方逐条判定' : '裁剪已关闭，也没有待生效的折叠'],
+    ...(Number.isFinite(limits.stop) ? [['还没到停手线', tokens - folding < limits.stop, `${number(tokens)}${folding ? ` − 待生效折叠 ${number(folding)}` : ''}，你设的停手线 ${number(limits.stop)}${tokens - folding >= limits.stop ? '：之后交给引擎的整体摘要，或接管' : ''}`]] : []),
+    ['有东西可裁或可折', cuts.length > 0 || taken > 0, cuts.length || taken ? [taken && `${taken} 段折叠`, cuts.length && `${cuts.length} 个旧结果，可省 ${number(savedBy(cuts))}${reach}`].filter(Boolean).join(' + ') : few.length ? `${few.length} 个旧结果只能省 ${number(savedBy(few))}，不到上下文的 ${100 * TURN_END_SHARE}%（${number(least)}）：改写一次会丢掉模型还留着的思考，先攒着` : options.localCut ? '没有够格的旧结果，原因见下方逐条判定' : '裁剪已关闭，也没有待生效的折叠'],
   ]
   if (options.cutTiming === 'economic') {
     checks.push(['裁了划算吗', !weighed || balance?.due === true,
-      !weighed ? (taken ? '历史反正要改写，顺带裁，不再算账' : '已过压力线，不再算账')
+      !weighed ? (taken ? '历史反正要改写，顺带裁，不再算账' : '离整体摘要很近了，不再算账')
         : balance ? `继续带着它们已多花 ${number(balance.rent)}，裁掉要付 ${number(balance.cost)}（重写约 ${number(balance.rewritten)} token）：${balance.due ? '该裁了' : `才到 ${Math.min(99, Math.floor((100 * balance.rent) / balance.cost))}%，再等等`}` : ''])
   }
   checks.push(['不在间隔期内', !waits || taken > 0, waits && taken === 0 ? '上一轮刚裁过，隔一轮再裁，免得缓存连着断两次' : taken && waits ? '有折叠在等，不受间隔限制' : '可以裁'])
@@ -138,7 +148,7 @@ export function explainEnd(ctx) {
   if (stop >= 0) return { gates, asked: false, cut: [], folds: 0, saved: 0, why: gates[stop].label, detail: gates[stop].detail }
 
   const was = new Map(asked.before.flatMap((row) => (row.toolResults ?? []).map((result) => [result.tool_use_id, result.text])))
-  const cut = asked.after.flatMap((row) => (row.toolResults ?? []).filter((result) => isCard(result.text) && !isCard(was.get(result.tool_use_id))).map((result) => ({ id: result.tool_use_id, card: result.text, saved: estimateTokens(was.get(result.tool_use_id)) - estimateTokens(result.text) })))
+  const cut = asked.after.flatMap((row) => (row.toolResults ?? []).filter(({ text, tool_use_id: id }) => isCard(text, id) && !isCard(was.get(id), id)).map((result) => ({ id: result.tool_use_id, card: result.text, saved: estimateTokens(was.get(result.tool_use_id)) - estimateTokens(result.text) })))
   const cutSaved = cut.reduce((sum, one) => sum + one.saved, 0)
   return { gates, asked: true, skipped: asked.skip, cut, folds: taken, foldSaved: folding, saved: cutSaved + (taken ? folding : 0), summaries: folds.map((fold) => fold.text) }
 }
@@ -146,8 +156,10 @@ export function explainEnd(ctx) {
 const FATE = {
   cut: '这次换成了卡片',
   ready: '够格了，但上面有一关没过，先留着',
+  enough: '够格了，但裁掉更旧的已经腾出足够的地方，先留着',
   folded: '随阶段一起折叠进归档',
   card: '以前已经换成卡片',
+  web: '网页内容不好重新找回，回合结束时不动，要腾地方时才裁',
   preview: '到达时就是预览，本来就短',
   active: '属于刚做完的这个任务，接下来多半还要用',
   recent: '在保留的最近几轮里',
@@ -155,7 +167,6 @@ const FATE = {
   image: '带图片：宿主只能用文字重建这一行，图会丢',
   small: `不到 ${number(CHUNK_MIN)} token，换卡片不划算`,
   failed: '失败输出，保留完整诊断',
-  beside: '同一轮里有长的 Read，只裁那个 Read',
   off: '裁剪已关闭',
 }
 
@@ -163,30 +174,28 @@ const FATE = {
 export function explainResults(ctx, ending) {
   const { options, host, rows, before, tokens } = ctx
   if (!options.enabled) return []
-  const { min, pressure } = gatesOf(host, options)
+  const { min, pressure, spares } = gatesOf(host, options)
   /** Below the start nothing is cut, not even beside a fold that lands. */
   const started = tokens >= min
   const kept = applyFolds(rows, before.folds ?? [])
   const left = new Set(kept.rows.flatMap((row) => (row.toolResults ?? []).map((result) => result.tool_use_id)))
   const calls = toolCalls(rows)
-  const guarded = tokens < pressure && lastUserIndex(kept.rows) >= 0
+  const guarded = spares || tokens < pressure
   const promptAt = lastUserIndex(kept.rows)
   const finished = roundsFrom(kept.rows).filter((round) => round.results.length > 0)
   const closed = guarded ? finished.filter((round) => round.end < promptAt) : finished
   const keep = Math.min(closed.length, options.keepRounds)
-  const floor = kept.rows.findLastIndex((row) => (row.toolResults ?? []).some((result) => isCard(result.text)))
+  const floor = kept.rows.findLastIndex((row) => (row.toolResults ?? []).some((result) => isCard(result.text, result.tool_use_id)))
   const images = imagesIn(rows)
 
   const fates = new Map()
   for (const round of finished) {
     const inRound = round.results.flatMap((index) => (kept.rows[index].toolResults ?? []).map((result) => ({ index, result, tokens: estimateTokens(result.text) })))
-    const longRead = inRound.some((one) => calls.get(one.result.tool_use_id)?.tool === 'Read' && one.tokens >= CHUNK_MIN)
     for (const { index, result, tokens: weight } of inRound) {
       const id = result.tool_use_id
-      const tool = calls.get(id)?.tool
       const at = closed.indexOf(round)
       fates.set(id,
-        isCard(result.text) ? 'card'
+        isCard(result.text, id) ? 'card'
         : isPreview(result.text, id) ? 'preview'
         : !options.localCut ? 'off'
         : at < 0 ? 'active'
@@ -194,14 +203,26 @@ export function explainResults(ctx, ending) {
         : weight < CHUNK_MIN ? 'small'
         : isToolFailure(result.text, result.isError) && !(options.cutFailed && weight >= 4_000) ? 'failed'
         : images.has(id) ? 'image'
+        : guarded && ['WebFetch', 'WebSearch'].includes(calls.get(id)?.tool) ? 'web'
         : index <= floor ? 'floor'
-        : longRead && tool !== 'Read' ? 'beside'
         : 'ready')
     }
   }
+  // Oldest first, round by round, until there is room enough.
+  const covered = savedIn(before.folds ?? [], kept.applied)
+  const plan = new Map(planOf(ctx, kept.rows, covered).map((cut) => [cut.toolUseId, savedBy([cut])]))
+  let size = tokens
+  for (const round of closed) {
+    const full = size <= stopOf(ctx, covered)
+    for (const id of round.results.flatMap((index) => (kept.rows[index].toolResults ?? []).map((result) => result.tool_use_id))) {
+      if (fates.get(id) !== 'ready') continue
+      if (full) fates.set(id, 'enough')
+      else size -= plan.get(id) ?? 0
+    }
+  }
   const ready = [...fates].filter(([, fate]) => fate === 'ready').map(([id]) => id).sort().join()
-  const planned = planOf(ctx, kept.rows, images).map((cut) => cut.toolUseId).sort().join()
-  if (started && tokens < BIG_GATE && ready !== planned) throw new Error(`explanation disagrees on what to cut: ${ready} / ${planned}`)
+  const planned = [...plan.keys()].sort().join()
+  if (started && ready !== planned) throw new Error(`explanation disagrees on what to cut: ${ready} / ${planned}`)
   if (started && ending.asked && !ending.skipped && ready !== ending.cut.map((cut) => cut.id).sort().join()) throw new Error('explanation disagrees with the cut that was made')
 
   return rows.flatMap((row) => (row.toolResults ?? []).map((result) => {

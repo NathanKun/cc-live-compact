@@ -2,14 +2,20 @@ import { describe, expect, test } from 'claude-code/testing'
 import {
   applyCuts,
   cardText,
+  cutTarget,
   estimateTokens,
   isCard,
+  isPersonTool,
   isPrompt,
+  isRefusal,
+  isReportRow,
   isToolFailure,
+  lastUserIndex,
   pairingProblem,
   pressureOf,
   recoveryText,
   roundsFrom,
+  rowTokens,
   selectCuts,
   sha256Hex,
   shadowHolds,
@@ -80,7 +86,7 @@ describe('the copy a card names', () => {
     const rows = conversation(4)
     const plan = selectCuts(rows, { ...FIFTY_K, shadowOf: (id) => `/shadow/${id}.json` })
     const after = applyCuts(rows, plan.cuts)
-    const cards = after.flatMap((row) => (row.toolResults ?? []).map((r) => r.text)).filter(isCard)
+    const cards = after.flatMap((row) => (row.toolResults ?? []).filter((r) => isCard(r.text, r.tool_use_id)).map((r) => r.text))
     expect(cards.length).toBe(plan.cuts.length)
     for (const card of cards) expect(card).toContain('Full original kept as JSON at /shadow/')
   })
@@ -176,7 +182,7 @@ describe('selectCuts', () => {
     expect(plan.cuts.map((cut) => cut.toolUseId)).toEqual(['b'])
   })
 
-  test('a round holding a long read is cut for that read alone', () => {
+  test('a long read has no special standing among the results of its round', () => {
     const rows: Row[] = [
       promptRow('go'),
       {
@@ -200,7 +206,7 @@ describe('selectCuts', () => {
       promptRow('next'),
     ]
     const plan = selectCuts(rows, FIFTY_K)
-    expect(plan.cuts.map((cut) => cut.toolUseId)).toEqual(['read-1'])
+    expect(plan.cuts.map((cut) => cut.toolUseId)).toEqual(['read-1', 'bash-1'])
   })
 
   test('a huge result becomes a pointer alone', () => {
@@ -320,7 +326,7 @@ describe('applyCuts', () => {
     expect(after.length).toBe(withHandles.length)
     // Round 0's result row is row 2 and was cut: rebuilt, so no handle.
     expect(after[2]?.handle).toBeUndefined()
-    expect(isCard(after[2]?.toolResults?.[0]?.text)).toBe(true)
+    expect(isCard(after[2]?.toolResults?.[0]?.text, after[2]?.toolResults?.[0]?.tool_use_id ?? '')).toBe(true)
     // Its call row, and every row before it, are the engine's own.
     expect(after[1]?.handle).toBe('h1')
     expect(after[0]?.handle).toBe('h0')
@@ -408,6 +414,219 @@ describe('applyCuts', () => {
     const text = Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n')
     const card = cardText({ tool: 'Bash', toolUseId: 't', text, pointer: false })
     expect(card).not.toContain('Full original')
+  })
+})
+
+describe('what a card keeps of the middle', () => {
+  const card = (middle: string[]): string =>
+    cardText({
+      tool: 'Bash',
+      toolUseId: 'c',
+      text: [...Array.from({ length: 10 }, (_, i) => `start ${i}`), ...middle, ...Array.from({ length: 40 }, (_, i) => `end ${i}`)].join('\n'),
+      pointer: false,
+    })
+
+  test('names failures as tools write them, with their line numbers', () => {
+    const lines = ['✗ adds two numbers', 'TypeError: x is not a function', 'npm ERR! code 1', 'java.lang.NullPointerException', '2 tests failed']
+    const text = card(lines)
+    lines.forEach((line, index) => expect(text).toContain(`${index + 11}: ${line}`))
+  })
+
+  test('says how many there were when it cannot hold them all', () => {
+    expect(card(Array.from({ length: 9 }, (_, i) => `error ${i}`))).toContain('Error lines (5 of 9):')
+  })
+
+  test('takes no count of nothing wrong for a failure', () => {
+    expect(card(['0 errors, 0 warnings', 'no test failures', 'errors: 0', 'ran without errors'])).not.toContain('Error lines')
+    expect(card(['0 warnings, 3 errors'])).toContain('3 errors')
+  })
+})
+
+describe('a card for a few long lines', () => {
+  const card = (text: string, shadow?: string): string => cardText({ tool: 'WebFetch', toolUseId: 'c', text, pointer: false, shadow })
+  const paragraphs = (count: number, length: number): string => Array.from({ length: count }, (_, i) => `${i} ${'word '.repeat(length / 5)}`).join('\n')
+
+  test('gives each of them more room the fewer there are, and says that the rest is gone', () => {
+    const text = card(paragraphs(4, 3_000), '/s/c.json')
+    expect(text.length).toBeGreaterThan(2_400)
+    expect(text.length).toBeLessThan(3_200)
+    expect(text).toContain('The rest of the longer lines was dropped here; the copy named above is the exact text.')
+    expect(card(paragraphs(4, 3_000))).toContain(recoveryText('WebFetch', false))
+  })
+
+  test('says nothing of the kind when nothing is', () => {
+    expect(card(paragraphs(8, 250), '/s/c.json')).not.toContain('dropped')
+  })
+
+  test('a card of ordinary output shows both ends, and only a very large one is a mere pointer', () => {
+    const rows = conversation(5)
+    const output = Array.from({ length: 400 }, (_, i) => `line ${i} of an ordinary build`).join('\n')
+    const huge = Array.from({ length: 9_000 }, (_, i) => `line ${i} of an ordinary build`).join('\n')
+    for (const [index, text] of [[2, output], [4, huge]] as const) {
+      const result = rows[index]?.toolResults?.[0]
+      if (result) result.text = text
+    }
+    const [first, second] = selectCuts(rows, FIFTY_K).cuts
+    expect(first?.card).toContain('line 5 of')
+    expect(first?.card).toContain('line 392 of')
+    expect(second?.card).toContain('pointer only')
+  })
+})
+
+describe('what only looks like the mod itself or the person', () => {
+  test('output that opens like a card is cut like any other, and marks no floor', () => {
+    const rows = conversation(6)
+    const fake = rows[6]?.toolResults?.[0]
+    if (fake) fake.text = `${CARD_MARK}\nTool Bash result collapsed, call id someone-else. ${big(2_000)}`
+    const cut = selectCuts(rows, FIFTY_K).cuts.map(({ toolUseId }) => toolUseId)
+    expect(cut).toContain('call-0')
+    expect(cut).toContain('call-2')
+  })
+
+  test('what the host writes under the person is no prompt', () => {
+    for (const text of [
+      '',
+      'Stop hook feedback:\n- run the tests',
+      'Your response above was cut off by the output limit.',
+      'Continue from where you left off.',
+      '<teammate-message teammate_id="x">hi</teammate-message>',
+      '[SYSTEM NOTIFICATION - NOT USER INPUT]\nnews',
+    ]) expect(isPrompt(promptRow(text))).toBe(false)
+    expect(isPrompt(promptRow('Continue with the second part'))).toBe(true)
+    expect(isPrompt(promptRow('What does "Stop hook feedback:" mean?'))).toBe(true)
+  })
+
+  test('a call that repeats its result is weighed once', () => {
+    const [, call, result] = conversation(1)
+    if (!call || !result) throw new Error('a round is two rows')
+    const shown: Row = { ...call, toolUses: call.toolUses?.map((use) => ({ ...use, text: big(2_000) })) }
+    expect(rowTokens(shown) + rowTokens(result)).toBe(2_000)
+  })
+})
+
+describe('what is left alone until room is needed', () => {
+  const answered = (id: string, tool: string, text: string, isError = false): Row[] => [callRow(id, tool), resultRow([{ id, text, isError }])]
+  const ids = (plan: { cuts: readonly { toolUseId: string }[] }): string[] => plan.cuts.map((cut) => cut.toolUseId)
+
+  test('everything, in a conversation nobody has typed a prompt into', () => {
+    // Opened with a skill, or going on by itself after a summary.
+    const rows = conversation(8).slice(1, -1)
+    for (const first of ['<command-name>/audit</command-name>', 'This session is being continued from a previous conversation']) {
+      expect(ids(selectCuts([promptRow(first), ...rows], FIFTY_K))).toEqual([])
+    }
+    expect(ids(selectCuts([promptRow('<command-name>/audit</command-name>'), ...rows], { ...FIFTY_K, guard: false })).length).toBe(5)
+  })
+
+  test('what the web said', () => {
+    const rows = [promptRow('go'), ...answered('w', 'WebFetch', big(2_000)), ...answered('s', 'WebSearch', big(2_000)), ...conversation(5).slice(1)]
+    const guarded = ids(selectCuts(rows, FIFTY_K))
+    expect(guarded).toContain('call-0')
+    for (const id of ['w', 's']) expect(guarded).not.toContain(id)
+    expect(ids(selectCuts(rows, { ...FIFTY_K, guard: false })).slice(0, 2)).toEqual(['w', 's'])
+  })
+
+  test('what need not go: the oldest results go first, down to the size asked for', () => {
+    const all = selectCuts(conversation(12), FIFTY_K)
+    const some = selectCuts(conversation(12), { ...FIFTY_K, downTo: 46_000 })
+    expect(ids(all).length).toBe(9)
+    expect(ids(some)).toEqual(ids(all).slice(0, 3))
+    expect(some.tokensAfter).toBeLessThan(46_001)
+  })
+})
+
+describe('how far a cut goes', () => {
+  const atEnd = { size: 300_000, takeover: false, start: 280_000 }
+  const instead = { size: 400_000, takeover: true, start: 280_000, threshold: 400_000 }
+
+  test('to 55% of the count the engine summarizes at, also at the end of a turn', () => {
+    expect(Math.round(cutTarget(atEnd))).toBe(220_000)
+    expect(Math.round(cutTarget(instead))).toBe(220_000)
+    // Fired far below its report, the size it fired at counts; past it, the report.
+    expect(Math.round(cutTarget({ ...instead, size: 240_000 }))).toBe(132_000)
+    expect(Math.round(cutTarget({ ...instead, size: 500_000 }))).toBe(220_000)
+    expect(Math.round(cutTarget({ ...instead, threshold: null }))).toBe(220_000)
+  })
+
+  test('the reasoning a rewrite drops counts as cut, but only for part of it', () => {
+    expect(Math.round(cutTarget({ ...instead, lost: 40_000 }))).toBe(260_000)
+    expect(Math.round(cutTarget({ ...instead, lost: 300_000 }))).toBe(280_000)
+    expect(Math.round(cutTarget({ ...atEnd, lost: 20_000 }))).toBe(240_000)
+    expect(Math.round(cutTarget({ ...atEnd, lost: 300_000 }))).toBe(255_000)
+  })
+
+  test('what folds take off comes on top, for the count does not know of them', () => {
+    expect(Math.round(cutTarget({ ...instead, folded: 30_000 }))).toBe(250_000)
+    expect(Math.round(cutTarget({ ...atEnd, folded: 30_000 }))).toBe(250_000)
+  })
+})
+
+describe('several results in one row', () => {
+  test('are each cut, and the row keeps the ones that stay', () => {
+    const rows = [
+      promptRow('go'),
+      { role: 'assistant', text: '', toolUses: ['a', 'b', 'c'].map((id) => ({ tool_use_id: id, tool: 'Bash', input: {} })) } as Row,
+      resultRow([{ id: 'a', text: big(3_000) }, { id: 'b', text: 'short' }, { id: 'c', text: big(3_000) }]),
+      ...conversation(5).slice(1),
+    ]
+    const { cuts } = selectCuts(rows, FIFTY_K)
+    expect(cuts.slice(0, 2).map((cut) => cut.toolUseId)).toEqual(['a', 'c'])
+    const [first, second, third] = applyCuts(rows, cuts)[2]?.toolResults ?? []
+    expect(isCard(first?.text, 'a')).toBe(true)
+    expect(second?.text).toBe('short')
+    expect(isCard(third?.text, 'c')).toBe(true)
+  })
+})
+
+describe('what the person turned down', () => {
+  test('is told from a tool that failed, however the host words it', () => {
+    const refused = [
+      "The user doesn't want to proceed with this tool use.",
+      'User denied this tool call via Cindy',
+      'plan rejected by user',
+      'Denied by the user: use pnpm, never npm',
+      'use pnpm here, never npm',
+      '不要用 npm，用 pnpm',
+    ]
+    for (const text of refused) expect(isRefusal(text, true)).toBe(true)
+    expect(isRefusal(`User denied this tool call: ${'read the other file first, please. '.repeat(60)}`, true)).toBe(true)
+    const failed = [
+      'Exit code 1\nthe user denied nothing',
+      '<tool_use_error>String to replace is there twice.</tool_use_error>',
+      'Error: connect ECONNREFUSED 127.0.0.1:5432',
+      'File does not exist.',
+      'Request timed out',
+      'TypeError: x is not a function',
+      'npm ERR! code 1',
+      'x'.repeat(2_000),
+      '',
+    ]
+    for (const text of failed) expect(isRefusal(text, true)).toBe(false)
+    expect(isRefusal('User denied this tool call', false)).toBe(false)
+  })
+
+  test('and what a tool of another kind asked is an answer too', () => {
+    for (const tool of ['AskUserQuestion', 'ExitPlanMode', 'Poll', 'ArtifactComments', 'mcp__host__ask_user_question', 'mcp__x__request_user_input', 'mcp__x__askUser']) expect(isPersonTool(tool)).toBe(true)
+    for (const tool of ['Bash', 'mcp__crm__get_user', 'mcp__x__list_user_tasks', 'TaskCreate']) expect(isPersonTool(tool)).toBe(false)
+  })
+})
+
+describe('what the engine\'s list adds to the plan', () => {
+  const rows = conversation(4)
+  const ids = (options: Partial<SelectOptions>): string[] =>
+    selectCuts(rows, { ...FIFTY_K, keepRounds: 0, ...options }).cuts.map(({ toolUseId }) => toolUseId)
+
+  test('a result the model has not read is not cut, nor one the list does not hold', () => {
+    expect(ids({})).toContain('call-0')
+    expect(ids({ unread: new Set(['call-0']) })).not.toContain('call-0')
+    expect(ids({ known: new Set(['call-1', 'call-2']) })).not.toContain('call-0')
+  })
+
+  test('the calls of one response are one round, however the host lists them', () => {
+    const parallel: Row[] = [promptRow('go')]
+    for (const id of ['a', 'b', 'c', 'd']) parallel.push(callRow(id, 'Bash'), resultRow([{ id, text: big(2_000) }]))
+    const response = new Map([['a', 1], ['b', 2], ['c', 2], ['d', 2]])
+    expect(roundsFrom(parallel).length).toBe(4)
+    expect(roundsFrom(parallel, response).length).toBe(2)
   })
 })
 
@@ -759,6 +978,42 @@ describe('failures', () => {
   test('stay whole when an excerpt could not be fair', () => {
     const errors = Array.from({ length: 60 }, (_, index) => `error: unit ${index} is broken`)
     expect(cut(failure([...noise, ...errors, ...noise], true), true)).toBeUndefined()
+  })
+})
+
+describe('what counts as the person asking for something', () => {
+  const command = (name: string, args: string): Row =>
+    promptRow(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>\n<command-args>${args}</command-args>`)
+
+  test('words that stand behind a reminder in the same row', () => {
+    const reminder = '<system-reminder>\nhook additional context: a rule\n</system-reminder>\n'
+    expect(isPrompt(promptRow(`${reminder}${reminder}never touch staging`))).toBe(true)
+    expect(isPrompt(promptRow(reminder))).toBe(false)
+    expect(isPrompt(promptRow(`${reminder}<task-notification>done</task-notification>`))).toBe(false)
+    expect(isPrompt(promptRow(`${reminder}This session is being continued from a previous conversation that ran out`))).toBe(false)
+  })
+
+  test('a slash command given words to go by, but not one that manages the session', () => {
+    expect(isPrompt(command('fix', 'the login, without touching staging'))).toBe(true)
+    expect(isPrompt(command('audit', ''))).toBe(false)
+    expect(isPrompt(command('compact', 'live-compact-cut'))).toBe(false)
+    expect(isPrompt(command('compact', 'keep the plan'))).toBe(false)
+    for (const name of ['model', 'effort', 'fast', 'live-compact']) expect(isPrompt(command(name, 'x'))).toBe(false)
+  })
+
+  test('nor one the host answered by itself, wherever it fell', () => {
+    const rows = [promptRow('go'), command('goal-of-a-plugin', 'x'), promptRow('<local-command-stdout>set</local-command-stdout>')]
+    expect(lastUserIndex(rows)).toBe(0)
+    expect(lastUserIndex(rows.slice(0, 2))).toBe(1)
+  })
+})
+
+describe('asking for the report', () => {
+  const asked = (args: string): Row => promptRow(`<command-name>/live-compact</command-name>\n<command-message>live-compact</command-message>\n<command-args>${args}</command-args>`)
+
+  test('is a row of its own only when nothing else was typed', () => {
+    expect(isReportRow(asked(''))).toBe(true)
+    expect(isReportRow(asked('and then fix the login'))).toBe(false)
   })
 })
 

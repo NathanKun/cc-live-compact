@@ -11,7 +11,7 @@
     },
     "minTokens": {
       "type": "number",
-      "description": "Context size, in tokens, from which finished work is cut and folds are offered. Left empty: 55% of the count the engine summarizes at, so it follows the context size you set.",
+      "description": "Context size, in tokens, from which finished work is cut and folds are offered. Left empty: cuts start at 70% of the count the engine summarizes at (55% with the takeover off) and folds at 55%, so both follow the context size you set. A number too large for the context in use is not used.",
       "title": "Cut threshold"
     },
     "keepRounds": {
@@ -34,8 +34,7 @@
     },
     "bigGate": {
       "type": "number",
-      "description": "Hard ceiling, in tokens, past which the engine's own summarizer is left to work. Below it the mod stands down at 80% of the count the engine reports it summarizes at, or at 70% of the window when it reports none.",
-      "default": 650000,
+      "description": "Conversation size, in tokens, from which the end of a turn is left alone and the rest is up to the engine's own summary. Left empty, there is no such size: cutting goes on, which makes fewer summaries. The cut in place of the summary does not depend on it.",
       "title": "Official compaction gate"
     },
     "localCut": {
@@ -57,13 +56,12 @@
     "takeover": {
       "type": "boolean",
       "title": "Stand in for the automatic summary",
-      "description": "When the engine is about to summarize the conversation, cut old results and apply waiting folds instead, if that takes at least a tenth off it.",
+      "description": "When the engine is about to summarize the conversation, cut old results and apply waiting folds instead, if that takes at least a tenth off it and leaves room to go on.",
       "default": true
     },
     "turnEndMinGain": {
       "type": "number",
-      "description": "Tokens a cut must save in all before it is asked for; 0 asks for any.",
-      "default": 0,
+      "description": "Tokens a cut at the end of a turn must save in all before it is asked for. Left empty: 3% of the conversation, since every cut also drops reasoning the model still held. 0 asks for any.",
       "title": "Smallest worthwhile cut"
     },
     "keepTokens": {

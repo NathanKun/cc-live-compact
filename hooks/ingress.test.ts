@@ -21,6 +21,23 @@ function arrival(change: Partial<Arrival> = {}): Arrival {
 }
 
 describe('what is previewed', () => {
+  test('never what a person said', () => {
+    expect(previewOf(arrival(), POLICY) === null).toBe(false)
+    for (const tool of ['Poll', 'FetchInboxMessage', 'ArtifactComments', 'mcp__host__ask_user']) expect(previewOf(arrival({ tool }), POLICY)).toBe(null)
+    const refused = `The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\n${log(2_000)}`
+    expect(previewOf(arrival({ text: refused, isError: true }), POLICY)).toBe(null)
+  })
+
+  test('never with half a character, wherever the error line is cut', () => {
+    for (const pad of ['', 'x']) {
+      const lines = log(1_000).split('\n')
+      lines[400] = `${pad}${'😀'.repeat(400)} error: broken ${'😀'.repeat(400)}`
+      const text = previewOf(arrival({ text: lines.join('\n') }), POLICY)?.text ?? ''
+      expect(text).toContain('error: broken')
+      expect(/\p{Cs}/u.test(text)).toBe(false)
+    }
+  })
+
   test('a long command output, with its beginning, its end and the way back', () => {
     const preview = previewOf(arrival(), POLICY)
     expect(isPreview(preview?.text, 'call-1')).toBe(true)

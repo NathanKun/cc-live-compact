@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import { ownRows, readWire, type Wire } from './wire'
 import {
   pairingProblem,
   shadowHolds,
@@ -7,6 +8,7 @@ import {
   shadowRecord,
   shadowRoot,
   COMPACT_COMMAND,
+  EARLY_SHARE,
   GATE_SHARE,
   MARKER,
   NO_REPORT_GATE_SHARE,
@@ -14,12 +16,13 @@ import {
   URGENT_TOKENS,
   type Cut,
   type Row,
+  BIG_GATE,
 } from './plan'
 import { readFoldRecord, type FoldRecord } from './archive'
 
 export async function homeOf($: EngineInterface): Promise<string | undefined> {
   try {
-    return (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE')) ?? undefined
+    return (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) || undefined
   } catch {
     return undefined
   }
@@ -41,6 +44,10 @@ export type Reading = {
   window: number
   /** The count at which the engine summarizes, when it reports one. */
   threshold: number | null
+  /** What the messages alone come to, reasoning included. */
+  messages?: number
+  /** False when the person switched automatic compaction off. */
+  summarizes?: boolean
 }
 
 /**
@@ -60,83 +67,93 @@ export async function readingOf($: EngineInterface): Promise<Reading> {
     }
     const threshold = context.breakdown?.autoCompactThreshold
     if (typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0) reading.threshold = threshold
+    const messages = context.breakdown?.categories?.find(({ name }) => name === 'Messages')?.tokens
+    if (typeof messages === 'number' && Number.isFinite(messages) && messages > 0) reading.messages = messages
+    if (context.breakdown?.isAutoCompactEnabled === false) reading.summarizes = false
   } catch {
     // No reading: the mod asks on its cadence and the hook decides.
   }
   return reading
 }
 
+/** What the mod goes by in a conversation, all in tokens. */
+export type Sizes = {
+  /** Where the engine summarizes, as far as is known; the window where it never does. */
+  limit: number
+  /** Close to that: `GATE_SHARE` of it, or `bigGate` when the person set a lower one. */
+  gate: number
+  /** Where cuts at the end of a turn start, and where folds are offered from. */
+  start: number
+  foldsFrom: number
+  /** Whether the mod may answer in place of the engine's summary. */
+  takeover: boolean
+  /** Whether the engine summarizes by itself at all. */
+  summarizes: boolean
+}
+
+/** The size at which the engine was seen to summarize, and the count it reported then. */
+export type Fired = { at: number; reported: number }
+
+/** How far past the size it once fired at a conversation may be before that is taken for outdated. */
+const FIRED_SLACK = 1.05
+
 /**
- * Where this mod stands down: `GATE_SHARE` of the count the engine reports it
- * summarizes at, or `NO_REPORT_GATE_SHARE` of the window when the engine
- * reports no count. Past that the summarizer is about to replace the
- * conversation anyway, so a cut would be undone.
+ * Works out the sizes from what the engine says and what it was seen to do.
  *
- * The share is there because the reported count is not the fire point: a host
- * compacts at a share of the context limit it is configured with. Measured
- * here, a 512k limit at 70% reports 479,000 and fires at 358,400 — the 80%
- * share puts the gate at 383,200 instead of 479,000, which is 25k past the
- * fire point rather than 121k past it. `bigGate` remains the hard ceiling.
- */
-export function gateOf(reading: Reading, gate: number): number {
-  const ceiling = reading.threshold
-    ? Math.floor(reading.threshold * GATE_SHARE)
-    : reading.window > 0
-      ? Math.floor(reading.window * NO_REPORT_GATE_SHARE)
-      : 0
-  return ceiling > 0 ? Math.min(gate, ceiling) : gate
-}
-
-/**
- * The size this mod starts at, given the one it stands down at: `minTokens` when
- * the person set it, else a share that follows the engine's own count. A host
- * that says nothing about its window leaves only a fixed number.
- */
-export function startOf(reading: Reading, gate: number, minTokens?: number): number {
-  if (minTokens !== undefined) return minTokens
-  return reading.threshold || reading.window > 0 ? Math.floor((gate * START_SHARE) / GATE_SHARE) : URGENT_TOKENS
-}
-
-/**
- * Whether a break the session's own view reports is only the replay's ordering.
+ * The count it reports is not always the fire point: a host compacts at a share of
+ * the context limit it is configured with. Measured here, a 512k limit at 70%
+ * reports 479,000 and fires at 358,400, and a report of 351,000 went with 222,206.
+ * So once it has fired in a session that size counts, for as long as the report
+ * stays what it was. A person may change the limit at any time.
  *
- * The host replays a message it preserved past a compaction, so that view can
- * hold a result before the call it answers. The list the engine sends carries
- * each pair the right way round. A break the wire list also shows is real; one
- * it does not show is the replay's, and standing down on it would refuse every
- * cut this session has left. A host that cannot produce the wire list is taken
- * at its word, as before.
+ * With automatic compaction switched off nothing makes room but this mod, up to
+ * the end of the window.
  */
-export async function replayOrdering($: EngineInterface, rows: readonly Row[]): Promise<boolean> {
-  const wire = await rowsOf($, 'api')
-  if (!wire) return false
-  return pairingProblem(wire) === null && pairingProblem(rows) !== null
-}
-
-/** The call and result ids a list holds, whichever order the replay put them in. */
-export function pairSignature(rows: readonly Row[]): string {
-  const calls: string[] = []
-  const results: string[] = []
-  for (const row of rows) {
-    for (const use of row.toolUses ?? []) calls.push(use.tool_use_id)
-    for (const result of row.toolResults ?? []) results.push(result.tool_use_id)
+export function sizesOf(
+  reading: Reading,
+  settings: { bigGate: number; minTokens?: number; takeover: boolean },
+  fired?: Fired,
+): Sizes {
+  const summarizes = reading.summarizes !== false
+  const takeover = settings.takeover && summarizes
+  const seen = fired && fired.reported === reading.threshold && reading.tokens <= fired.at * FIRED_SLACK ? fired.at : Number.POSITIVE_INFINITY
+  const said = summarizes ? reading.threshold && Math.min(reading.threshold, seen) : reading.window || undefined
+  const near = said ? Math.floor(said * GATE_SHARE) : reading.window > 0 ? Math.floor(reading.window * NO_REPORT_GATE_SHARE) : BIG_GATE
+  const gate = Math.min(settings.bigGate, near)
+  // A fixed number when the host tells nothing of its size. One the person set for a
+  // larger window does not count on a smaller one: it would leave nothing to work in.
+  const from = (share: number): number => {
+    if (settings.minTokens !== undefined && settings.minTokens < gate) return settings.minTokens
+    return said || reading.window > 0 ? Math.floor((gate * share) / GATE_SHARE) : URGENT_TOKENS
   }
-  calls.sort()
-  results.sort()
-  return `${calls.join(',')}|${results.join(',')}`
+  return {
+    limit: said ?? near,
+    gate,
+    start: from(takeover ? START_SHARE : EARLY_SHARE),
+    foldsFrom: from(EARLY_SHARE),
+    takeover,
+    summarizes,
+  }
 }
 
-/** The session's own rows, or null when the host answers with none.
- *
- * `as: 'api'` asks for the list the engine puts on the wire. The two are not
- * the same list: this host replays a preserved message past a compaction, so
- * the session's own view can hold a call and its result in the other order,
- * while the request carries each pair the right way round. Only the wire list
- * says what the API would accept.
+/**
+ * The call and result ids a list holds, whichever order the replay put them in
+ * and however often. `without` leaves out what a fold took away.
  */
-export async function rowsOf($: EngineInterface, as?: 'api'): Promise<Row[] | null> {
+export function pairSignature(rows: readonly Row[], without?: ReadonlySet<string>): string {
+  const calls = new Set<string>()
+  const results = new Set<string>()
+  for (const row of rows) {
+    for (const use of row.toolUses ?? []) if (!without?.has(use.tool_use_id)) calls.add(use.tool_use_id)
+    for (const result of row.toolResults ?? []) if (!without?.has(result.tool_use_id)) results.add(result.tool_use_id)
+  }
+  return `${[...calls].sort().join(',')}|${[...results].sort().join(',')}`
+}
+
+/** The session's own rows, or null when the host answers with none. */
+export async function rowsOf($: EngineInterface): Promise<Row[] | null> {
   try {
-    const rows = as === 'api' ? await $.session.messages({ as }) : await $.session.messages()
+    const rows = await $.session.messages()
     return Array.isArray(rows) && rows.length > 0 ? (rows as unknown as Row[]) : null
   } catch {
     return null
@@ -144,40 +161,25 @@ export async function rowsOf($: EngineInterface, as?: 'api'): Promise<Row[] | nu
 }
 
 /**
- * The call ids whose result carries an image or a document beside its text.
- * The engine rebuilds a row it is handed back from `role`, `text` and its tool
- * blocks alone, so a result like that cannot be replaced with a card without
- * dropping what it holds. The plan leaves its whole row whole.
+ * The list the engine puts on the wire, read against the session's own rows, or
+ * null when it cannot be had.
+ *
+ * The two are not the same list. This host replays a message it preserved past
+ * a compaction, so the session's own view can hold a call and its result in the
+ * other order, or twice, while the request carries each pair once and the right
+ * way round. And only this list has what came along with a result: pictures,
+ * and what the person wrote while the model was working. Without it nothing is
+ * rewritten, since nobody could say what that would lose.
  */
-export async function imageResultIds($: EngineInterface, agentId?: string): Promise<Set<string>> {
-  const found = new Set<string>()
+export async function wireOf($: EngineInterface, rows: readonly Row[], agentId?: string): Promise<Wire | null> {
   try {
-    const api = agentId === undefined
+    const list = agentId === undefined
       ? await $.session.messages({ as: 'api' })
       : await $.session.messages({ as: 'api', agentId })
-    if (!Array.isArray(api)) return found
-    for (const message of api) {
-      const content = (message as { content?: unknown }).content
-      if (!Array.isArray(content)) continue
-      for (const block of content) {
-        const typed = block as { type?: string; tool_use_id?: string; content?: unknown }
-        if (typed.type !== 'tool_result' || !typed.tool_use_id) continue
-        const inner = typed.content
-        if (
-          Array.isArray(inner) &&
-          inner.some((part) => {
-            const kind = (part as { type?: string } | null)?.type
-            return typeof kind === 'string' && kind !== 'text'
-          })
-        ) {
-          found.add(typed.tool_use_id)
-        }
-      }
-    }
+    return Array.isArray(list) && list.length > 0 ? readWire(list, ownRows(rows)) : null
   } catch {
-    // No API form to read: the rows are used as given.
+    return null
   }
-  return found
 }
 
 /** Where this session's originals are kept, or null without a home. */

@@ -2,7 +2,7 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for Claude Code by way of
 // DSH Live Compact 1.2.x: this host's tool names, and shell commands that only
 // read a file held to the same threshold as the Read tool.
-import { archiveText, estimateTokens, sliceEnd, sliceStart, PREVIEW_MARK } from './plan'
+import { archiveText, estimateTokens, isPersonTool, isRefusal, sliceEnd, sliceStart, PREVIEW_MARK } from './plan'
 import { CONTEXT_TOOL_NAME } from './archive'
 import { ingressThreshold, previewPays, POLICY_PRIORS } from './policy'
 
@@ -113,7 +113,7 @@ function excerpt(lines: readonly string[]): string {
   const line = lines[at]
   if (line !== undefined) {
     const from = Math.max(0, line.search(DIAGNOSTIC) - 150)
-    parts.push(`[first error @ line ${at + 1}] ${sliceStart(line.slice(from), 600)}`)
+    parts.push(`[first error @ line ${at + 1}] ${sliceStart(sliceEnd(line, line.length - from), 600)}`)
   }
   parts.push(
     lines.length > HEAD_LINES + TAIL_LINES
@@ -157,7 +157,7 @@ export type Preview = { text: string; saved: number }
  */
 export function previewOf(arrival: Arrival, policy: IngressPolicy): Preview | null {
   const { tool, toolUseId, text, isError, input, path } = arrival
-  if (KEPT_WHOLE.has(tool) || touchesArchive(input)) return null
+  if (KEPT_WHOLE.has(tool) || isPersonTool(tool) || isRefusal(text, isError) || touchesArchive(input)) return null
   const total = estimateTokens(text)
   const huge = text.length > 200_000
   // A call this mod did not see could have been a read: it gets that threshold.

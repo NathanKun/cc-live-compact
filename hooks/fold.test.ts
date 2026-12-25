@@ -3,6 +3,7 @@ import { estimateTokens, pairingProblem, type Row } from './plan'
 import { directoryOf } from './archive'
 import { applyFolds, filesOf, findGroups, groupsOf, offerFold, planFolds, FoldRefusal, NOTICE_TOKENS, type Grant } from './fold'
 import { PolicyController, type Decision } from './policy'
+import { LIST_MAX } from './wire'
 
 const FOLDER = '/home/u/.claude/live-compact/shadow/s1'
 
@@ -97,8 +98,49 @@ describe('groups', () => {
       ...round('list', 10, 'TodoWrite', { todos: [{ content: 'x', status: 'pending' }] }),
       ...round('open').slice(0, 1),
     ]
-    const complete = groupsOf(rows, { images: new Set(['img']) }).map((group) => group.complete)
+    const complete = groupsOf(rows, { locked: new Set(['img']) }).map((group) => group.complete)
     expect(complete).toEqual([false, false, false, false])
+  })
+
+  test("the person's answers and refusals are not for a summary to retell", () => {
+    const refused = "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nuse the other branch"
+    const rows = [
+      said('user', 'go'),
+      ...round('ask', 10, 'AskUserQuestion', {}),
+      ...round('plan', 10, 'ExitPlanMode', {}),
+      { role: 'assistant' as const, text: '', toolUses: [{ tool_use_id: 'no', tool: 'Bash', input: {} }] },
+      { role: 'user' as const, text: '', toolResults: [{ tool_use_id: 'no', text: refused, isError: true }] },
+      ...round('work'),
+    ]
+    expect(groupsOf(rows).map((group) => group.complete)).toEqual([true, false, false, false, true])
+  })
+
+  test('nor is what the person wrote while allowing a call', () => {
+    const rows = [said('user', 'go'), ...round('a'), ...round('b')]
+    const answer = rows[2]
+    if (answer) answer.text = 'yes, but only on staging'
+    expect(groupsOf(rows).map((group) => group.complete)).toEqual([true, false, true])
+  })
+
+  test('words the person sent in the middle of a turn part a stretch, news of a task does not', () => {
+    const rider = (body: string): Row => said('user', `<system-reminder>\n${body}\n</system-reminder>`)
+    const rows = [
+      said('user', 'go'),
+      ...round('a'),
+      rider('The user sent a new message while you were working:\nuse tabs'),
+      ...round('b'),
+      rider('[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>done</task-notification>'),
+      ...round('c'),
+      rider('Something else the host says.'),
+    ]
+    expect(groupsOf(rows).map((group) => group.kind).join(' ')).toBe('user work notice work work work notice')
+  })
+
+  test('a command the host answered by itself parts no stage', () => {
+    const command = said('user', '<command-name>/plugin-thing</command-name>\n<command-args>x</command-args>')
+    const kinds = (rows: Row[]) => groupsOf(rows).map(({ kind }) => kind).join(' ')
+    expect(kinds([said('user', 'go'), ...round('a'), command, said('user', '<local-command-stdout>set</local-command-stdout>'), ...round('b')])).toBe('user work notice notice work')
+    expect(kinds([said('user', 'go'), ...round('a'), command, ...round('b')])).toBe('user work user work')
   })
 
   test('a finished list may go, unless that brings an unfinished one back', () => {
@@ -145,7 +187,7 @@ describe('the notice', () => {
   })
 
   test('says how close the end is when it is close', () => {
-    expect(urgent(history()).grant.notice).toContain('Only ~6K tokens are left')
+    expect(urgent(history()).grant.notice).toContain('At most ~6K tokens are left')
   })
 })
 
@@ -184,12 +226,94 @@ describe('a submission', () => {
     )
   })
 
-  test('is refused once the rows under its ids are others', () => {
+  test('finds what was listed by what it is, wherever it stands by now', () => {
+    // Past the engine's 4,096 newest rows every new one moves the others up.
     const moved = [said('user', 'something new at the front'), said('assistant', 'yes'), ...rows]
-    const now = groupsOf(moved)
-    expect(refusal(() => planFolds({ rows: moved, groups: now, grant, folder: FOLDER, changes: [{ start_id: 'r0003', text: 'x' }] }))).toContain(
-      'does not list',
-    )
+    const change = [{ start_id: 'r0001', end_id: 'r0005', text: 'Did the first task.' }]
+    const [fold] = planFolds({ rows: moved, groups: groupsOf(moved), grant, folder: FOLDER, changes: change })
+    expect(fold?.pending.keys).toEqual(plan(change)[0]?.pending.keys)
+    expect(findGroups(moved, groupsOf(moved), ['run a1'], grant).map(({ id }) => id)).toEqual(['r0001'])
+  })
+
+  describe('in a list so long that its oldest rows are missing', () => {
+    // The notice was written when all rows were there; since then the first two calls dropped off.
+    const long = (count: number): Row[] => [...rows, ...Array.from({ length: count }, (_, i) => said(i % 2 ? 'user' : 'assistant', `line ${i}`))]
+    const partial = long(LIST_MAX).slice(3)
+    const change = [{ start_id: 'r0001', end_id: 'r0005', text: 'Did the first task.' }]
+    const submit = (from: Row[], changes: unknown) => planFolds({ rows: from, groups: groupsOf(from), grant, folder: FOLDER, changes })
+
+    test('a range is folded from the first row that is left of it', () => {
+      expect(submit(long(LIST_MAX), change)[0]?.pending.keys.length).toBe(3)
+      expect(submit(partial, change)[0]?.pending.keys).toEqual(submit(long(LIST_MAX), change)[0]?.pending.keys.slice(1))
+    })
+
+    test('a range that is gone does not hold up the others', () => {
+      const later = long(LIST_MAX).slice(6)
+      const both = [...change, { start_id: 'r0007', end_id: 'r0009', text: 'Did the second task.' }]
+      expect(submit(later, both).length).toBe(1)
+      expect(refusal(() => submit(later, change))).toContain('not a range')
+    })
+
+    test('in a short list a missing start is still refused', () => {
+      expect(refusal(() => submit(rows.slice(3), change))).toContain('not a range')
+    })
+
+    test('the same words are told apart by the call before them', () => {
+      const turn = (id: string): Row[] => [said('user', `do ${id}`), ...round(id), said('assistant', 'Done.')]
+      const all = [...turn('a'), ...turn('b'), ...turn('c')]
+      const keys = (from: Row[]) => groupsOf(from).filter(({ title }) => title === 'Done.').map(({ key }) => key)
+      expect(new Set(keys(all)).size).toBe(3)
+      expect(keys(all.slice(4))).toEqual(keys(all).slice(1))
+    })
+  })
+
+  test('is refused when it says next to nothing about a long stage', () => {
+    const long = history()
+    const first = long[2]?.toolResults?.[0]
+    if (first) first.text = 'x'.repeat(160_000)
+    const offer = urgent(long).grant
+    const fold = (text: string) => planFolds({ rows: long, groups: groupsOf(long), grant: offer, folder: FOLDER, changes: [{ start_id: 'r0001', end_id: 'r0005', text }] })
+    expect(refusal(() => fold('done'))).toContain('would lose what was found out')
+    expect(fold('The first task is done: both runs were green after the parser fix. '.repeat(3)).length).toBe(1)
+  })
+
+  test('the list a summary left behind is no part of any stage', () => {
+    const rows = [...history(), said('user', `live-compact-archive\nIn /a:\n- x → c1`), ...round('after'), said('user', 'next')]
+    const group = groupsOf(rows).find(({ first }) => rows[first]?.text.startsWith('live-compact-archive'))
+    expect(group?.complete).toBe(false)
+    expect(group?.kind).toBe('summary')
+  })
+
+  test('a match is quoted without halving a character', () => {
+    const emoji = history()
+    const first = emoji[2]?.toolResults?.[0]
+    if (first) first.text = `${'😀'.repeat(60)}needle${'😀'.repeat(60)}`
+    for (const pad of ['', 'x']) {
+      if (first) first.text = pad + first.text
+      const [match] = findGroups(emoji, groupsOf(emoji), ['needle'], urgent(emoji).grant)
+      expect(match?.cue).toContain('needle')
+      expect(/\p{Cs}/u.test(match?.cue ?? '')).toBe(false)
+    }
+  })
+
+  test('takes in news that a cut has meanwhile given a row of its own, but nothing else that was not listed', () => {
+    const rider = (body: string): Row => said('user', `<system-reminder>\n${body}\n</system-reminder>`)
+    const listed = history()
+    const offer = urgent(listed).grant
+    const changes = [{ start_id: 'r0001', end_id: 'r0005', text: 'The first task is done: both runs were green.' }]
+    const fold = (row: Row) => {
+      const rows = [...listed.slice(0, 3), row, ...listed.slice(3)]
+      return planFolds({ rows, groups: groupsOf(rows), grant: offer, folder: FOLDER, changes })
+    }
+    const [plan] = fold(rider('[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>done</task-notification>'))
+    expect(plan?.record.text).toContain('task-notification')
+    expect(refusal(() => fold(rider('The user sent a new message while you were working:\nuse tabs')))).toContain('does not list')
+    expect(refusal(() => fold(rider('A rule of the folder.')))).toContain('does not list')
+  })
+
+  test('is refused once what was listed is gone', () => {
+    const others = [said('user', 'another conversation'), ...round('x1'), ...round('x2'), said('user', 'next')]
+    expect(refusal(() => planFolds({ rows: others, groups: groupsOf(others), grant, folder: FOLDER, changes: [{ start_id: 'r0001', text: 'x' }] }))).toContain('not a range')
   })
 })
 
@@ -237,6 +361,58 @@ describe('putting a fold in place', () => {
     expect(summaries.length).toBe(2)
     expect(summaries[0]?.title).toBe('Did the first task.')
     expect(findGroups(next, groupsOf(next), ['the second'], undefined).map((match) => match.id)).toEqual([summaries[1]?.id])
+  })
+})
+
+describe('a history the host lists twice', () => {
+  const rows = history()
+  const folds = () => {
+    const { grant } = urgent(rows)
+    const changes = [{ start_id: 'r0001', end_id: 'r0005', text: 'first task: both runs green' }]
+    return planFolds({ rows, groups: groupsOf(rows), grant, changes, folder: FOLDER }).map(({ pending }) => pending)
+  }
+
+  test('loses the second copy of a folded stretch as well', () => {
+    const { rows: after, applied } = applyFolds([...rows, ...rows.slice(1, 5)], folds())
+    expect(applied.length).toBe(1)
+    expect(JSON.stringify(after)).not.toContain('"a1"')
+    expect(JSON.stringify(after)).not.toContain('"a2"')
+    expect(pairingProblem(after)).toBeNull()
+  })
+
+  test('keeps the stretch when a row outside holds half of one of its calls', () => {
+    const both: Row = { role: 'user', text: '', toolResults: [{ tool_use_id: 'a1', text: 'x' }, { tool_use_id: 'c1', text: 'y' }] }
+    const { rows: after, applied } = applyFolds([...rows, both], folds())
+    expect(applied).toEqual([])
+    expect(after.length).toBe(rows.length + 1)
+  })
+})
+
+describe('the archive of a fold', () => {
+  test('holds what was said and sent, not what the host keeps beside it', () => {
+    const rows = history()
+    const file = 'the whole file '.repeat(1_000)
+    Object.assign(rows[2]?.toolResults?.[0] ?? {}, { result: { originalFile: file } })
+    Object.assign(rows[1]?.toolUses?.[0] ?? {}, { text: file, result: { originalFile: file } })
+    const { grant } = urgent(rows)
+    const changes = [{ start_id: 'r0001', end_id: 'r0005', text: 'first task: both runs green' }]
+    const riders = new Map([['a1', [{ kind: 'notice' as const, text: 'news of a task' }]]])
+    const [plan] = planFolds({ rows, groups: groupsOf(rows), grant, changes, folder: FOLDER, riders })
+    const kept = JSON.stringify(plan?.record)
+    expect(kept).not.toContain('the whole file')
+    expect(kept).not.toContain('"handle"')
+    expect(plan?.record.text).toContain('news of a task')
+    expect(plan?.record.text).toContain('run a1')
+  })
+
+  test('is measured in bytes, as the disk is', () => {
+    const rows = history()
+    // Three bytes a character: 2.4 million of them, 1.6 million tokens.
+    const first = rows[2]?.toolResults?.[0]
+    if (first) first.text = '漢'.repeat(800_000)
+    const { grant } = urgent(rows)
+    const changes = [{ start_id: 'r0001', end_id: 'r0005', text: 'first task: both runs green. '.repeat(10) }]
+    expect(refusal(() => planFolds({ rows, groups: groupsOf(rows), grant, changes, folder: FOLDER }))).toContain('too large')
   })
 })
 

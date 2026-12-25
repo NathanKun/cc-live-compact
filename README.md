@@ -38,10 +38,16 @@ over, what was not, and why.
 
 ## What it does and does not do
 
-- **The task at hand is left alone.** Nothing the current prompt opened is cut
-  until the conversation nears the gate; then its newest three tool rounds stay.
-  Of finished tasks the newest three rounds stay too, and the rest goes in one
-  batch.
+- **The task at hand is left alone.** Nothing the current prompt opened is cut at
+  the end of a turn: the next prompt may well go on with it. Only when the engine is
+  about to summarize are its oldest results cut as well, no more of them than it
+  takes to make room, and never the newest three rounds.
+  (With `takeover` or the engine's automatic compaction off that cut never comes, so
+  there the end of a turn may touch the task at hand once there is little room left.)
+  Of finished tasks the newest three rounds stay too; the rest goes from the oldest
+  on, in one batch, and only until there is room again. Where nobody has
+  typed a prompt — a session opened with a skill, or going on by itself after a
+  summary — everything counts as the task at hand.
 - **Only the tail is rebuilt.** Every message before the cut keeps the
   engine's own handle, so it is sent byte for byte as before. Whether the prompt
   cache then reads it again is up to the provider — see *What a cut costs*.
@@ -58,6 +64,14 @@ over, what was not, and why.
   an image or a document is never rebuilt — not just that result, because the
   engine rebuilds a row from its text blocks alone and the image would go with
   it.
+- **What you said is kept as you said it.** Your answers to a question or a plan
+  and the reasons you gave for refusing a call are results too; they are neither
+  cut nor folded. Hosts word a refusal differently and some pass on the bare reason,
+  so a short error that has nothing of a failure about it counts as one. Reports of
+  other agents and results of skills are not cut either: they are rare and dear to
+  get again. What the web said is only cut when the engine is about to summarize.
+  Nor is a result the model has not read yet cut. See also *What travels with a
+  result*.
 - **It is not a substitute for compaction.** A `/compact` you type goes to the
   summarizer, untouched. At the engine's own threshold this mod answers only when
   it can take at least a tenth off the conversation; otherwise the summary is made.
@@ -75,8 +89,8 @@ against a trip back to the archive: 1,300 tokens at most sizes, more
 when the session has shown that it keeps opening originals again. What the model
 asked to *read* arrives whole up to 12,000 tokens: `Read`, `WebFetch`, and shell
 commands that only print files (`cat`, `sed -n`, `git diff`). Failures arrive
-whole up to 8,000. Edits, to-do lists, other agents' reports and anything read
-from the archive are never touched, and neither is a subagent's work.
+whole up to 8,000. Edits, to-do lists, other agents' reports, what a person said and
+anything read from the archive are never touched, and neither is a subagent's work.
 
 ```
 ok 1 suite 0 case finished in 0 ms
@@ -96,8 +110,10 @@ the model could not open what was left out.
 ## Stage folds
 
 During a turn the mod adds up what re-reading the finished part of the
-conversation has cost. Once that reaches the price of folding it, or the
-conversation nears the gate, a notice travels with the next tool result. It
+conversation has cost. Once that reaches the price of folding it, a notice travels
+with the next tool result. It also goes out once a turn from 80% of the engine's count
+on, for finished work alone, and when the conversation nears the engine's own summary
+(that 80%, with `takeover` off), then for older parts of the running task as well. It
 lists the ranges that may go and asks for a summary of each:
 
 ```
@@ -111,10 +127,15 @@ The model may ignore it. If it answers, the ranges are archived at once and are
 replaced when the turn ends — this host rewrites history only between turns. What
 stands in their place is the model's summary, a directory of the archived lines
 (`fold:<id>#L195-L380`), and the path of the original. Your own messages are
-never folded, and neither is a call without its result, a row with an image or
-the current to-do list. Several summaries can later be folded into one.
+never folded, and neither are your answers to a question, a plan or a permission
+prompt, a call without its result, a row with an image or the current to-do list.
+What you typed while the model was working stays beside the summary, word for
+word. Several summaries can later be folded into one. A failed result is no exception:
+no cut touches it, but it goes with the stage it belongs to, and its text can be read
+in the archive.
 
-At most two notices go out in a turn. After two refused submissions in a turn, or
+A summary of a sentence or two is enough; one of a few words for a stage of 20,000
+tokens or more is sent back. At most two notices go out in a turn. After two refused submissions in a turn, or
 three in a row, folding pauses.
 
 ## What a cut costs
@@ -146,7 +167,8 @@ little for it. That is why nothing happens before the conversation is large, and
 why folds wait for the end of the turn.
 
 `cutTiming: economic` goes further and waits until what the results have cost to
-carry reaches the price of taking them out, or the conversation nears the gate.
+carry reaches the price of taking them out, or the conversation reaches 80% of the
+count the engine summarizes at.
 
 The prices behind that rule, and behind the offer of a fold, are one fixed set of
 ratios for every model: a token written to the cache counts 40 times, a token of
@@ -174,14 +196,14 @@ All of them are rows in `/config`.
 | Setting | Default | |
 |---|---|---|
 | `enabled` | on | The whole mod |
-| `minTokens` | empty | Below this conversation size nothing is cut or folded. Empty: 55% of the count the engine summarizes at |
-| `bigGate` | 650,000 | Past this the engine's summarizer has it |
+| `minTokens` | empty | Below this conversation size nothing is cut or folded. Empty, or too large for the context in use: cuts start at 70% of the count the engine summarizes at (55% with `takeover` off), folds at 55% |
+| `bigGate` | empty | From this size on the end of a turn is left alone. Empty: never |
 | `ingressOffload` | off | Preview long results on arrival |
 | `ingressMinTokens` | 0 | Never preview below this size; 0 leaves it to the policy |
 | `localCut` | on | Cut finished results |
 | `cutTiming` | `eager` | `eager`: after every turn with something to cut; `economic`: once it pays |
-| `takeover` | on | Cut in place of the engine's summary, when that takes at least a tenth off |
-| `turnEndMinGain` | 0 | Least a cut must save in all |
+| `takeover` | on | Cut in place of the engine's summary, when that takes at least a tenth off and leaves room to go on |
+| `turnEndMinGain` | empty | Least a cut at the end of a turn must save in all. Empty: 3% of the conversation; 0: anything |
 | `keepRounds` | 3 | Newest finished rounds kept; 0 keeps none once their task is over |
 | `keepTokens` | 0 | Most tokens those rounds may hold; the newest always stays |
 | `chunkMin` | 1,000 | Smallest result worth a card |
@@ -191,7 +213,9 @@ All of them are rows in `/config`.
 | `foldConservatism` | `standard` | How many times over a fold must pay: `standard` (once), `light` (twice, with longer instructions) or a number |
 
 `localCut` off and `ingressOffload` on is Penro Loop as published. For the behaviour
-of 0.3, set `minTokens` to 20,000 and turn `stageFold` and `takeover` off.
+of 0.3, set `minTokens` to 20,000 and `turnEndMinGain` to 0, and turn `stageFold`
+and `takeover` off. The model can open cut originals as long as `enabled` is on; without
+it the path on the card still leads to them.
 
 ### Which settings matter
 
@@ -209,34 +233,61 @@ behave the same whatever was cut, so read the figures against one another:
 - **The context size matters most.** Summarizing at 500,000 instead leaves 191 with
   the mod and 230 without, at 800,000 95 and 115. Whether answers stay as good in a
   longer conversation was not measured.
-- Starting late costs no summary and avoids three rewrites in ten.
+- Starting late costs no summary. With the takeover on, starting at 55%, at 70% or
+  only at the threshold came to 352, 352 and 353 summaries, and the later start cut
+  less (240 sessions, 2026-12-25, as in the next two points).
+- Not stopping at 80%: 348 summaries instead of 352, and 359 instead of 372 with the
+  takeover off. Summarizing at 967,000 it is 76 instead of 82.
+- Every rewrite also drops the reasoning the model still held, so one that frees next
+  to nothing is a poor trade. Asking for 3% of the conversation instead of anything
+  halved the rewrites (459 to 209) and kept a third of that reasoning, for 346
+  summaries instead of 338 (238 sessions, 2026-12-25).
+- Never touching the task at hand at the end of a turn costs nothing: 347 summaries
+  instead of 346 (239 sessions, 2026-12-25). The cut at the threshold makes up for it.
+  Sparing web results and sessions without a prompt as well cost five more.
+- Stopping at 55% at the end of a turn instead of cutting all that is finished costs
+  none. All in all it is 347 now, against 386 without the mod (1,322 against 1,390
+  when summarizing at 167,000, 77 against 94 at 967,000).
 - `keepRounds` at 3 or 10 and previews on or off moved the count by 1 – 3%.
 - About 1% of what was cut was asked for again within forty requests.
 
 ## When it acts
 
-- Below `minTokens` nothing is cut or folded. Left empty it is **55% of** the count
-  the engine reports it summarizes at, so it moves when you change the context size;
-  a number you set does not move. On a host that reports no window it is 20,000.
+- Cuts start at **70%** of the count the engine summarizes at, folds are offered from
+  **55%** on, so both move when you change the context size. With `takeover` off cuts
+  start at 55% too: a single turn may then use up the rest. `minTokens` sets one
+  number for both, and does not move. On a host that reports no window it is 20,000.
   Previews do not wait for a size.
-- At or past `bigGate` (default 650,000) it stands down — and never later than
-  **80% of** the count the engine reports it summarizes at
-  (`autoCompactThreshold`, read from a local `breakdown: "summary"`), or 70% of
-  the window when the engine reports no count. `bigGate` is a hard ceiling that
-  does not move; the share below it is computed on every reading.
-- **The reported count is not where the host actually summarizes.** The host
-  compacts at a share of the context limit it is configured with — 60% of a
-  351k limit in one measurement, 70% of a 512k one since — and
-  `autoCompactThreshold` is not that point. It read 351,000 while the host
-  fired at 222,206 (`trigger: "auto"`, 25.9 s, 222,206 → 13,440), and it reads
-  479,000 now against a 70% × 512k = 358,400 fire point. The 80% share puts the
-  gate at 383,200 on those numbers: 25k past the fire point rather than 121k
-  past it. It is a cushion, not a guarantee — a host that compacts below the
-  share still fires first, and that cut is undone with the rest.
+- A cut takes the oldest results first and stops at **55%**, or as far below another
+  start in proportion. The rest stays whole, to be used without being fetched again.
+  The reasoning a rewrite drops counts towards that: it is what the engine says the
+  messages hold beyond the rows. Being an estimate, it never stands for all of a cut:
+  a takeover takes at least 30% and the end of a turn 15%, if there is that much.
+- From the start on it cuts whenever there is enough to cut, right up to the engine's own
+  summary. 0.6.0 stood down at 80%, since a summary would soon undo the cut; going on
+  spares more summaries (see *Which settings matter*). `bigGate` brings such a limit
+  back.
+- The count comes from the engine (`autoCompactThreshold`, read from a local
+  `breakdown: "summary"`); without one, 70% of the window counts as near.
+- **The reported count is not always where the host summarizes.** A host compacts at
+  a share of the context limit it is configured with. It read 351,000 here while the
+  host fired at 222,206 (`trigger: "auto"`, 25.9 s, 222,206 → 13,440), and 479,000
+  against a fire point of 70% × 512k = 358,400. So the first time the engine fires
+  short of its report the mod notes the size, and the rest of the session goes by
+  it, until the report changes or the conversation grows past it unharmed. That
+  first time the takeover still works: what it cuts down to is measured by the size
+  the engine fired at.
+- **With automatic compaction switched off** nothing else makes room. The mod then
+  counts up to the end of the window, starts at 55% of it, and says so in the notice
+  and in `/live-compact`.
 - When the host answers with the session's own rows and they are big enough to
   be the conversation, a turn with nothing old enough to cut is passed over
   without asking. The `Not compacted · …` line only appears when the mod asked
   and the hook found nothing.
+- What there is to cut has to add up to 3% of the conversation (`turnEndMinGain`),
+  unless a fold is waiting: then the history is rewritten anyway.
+- The originals are written before it asks. While none can be kept, as on a full
+  disk, it does not ask, and `/live-compact` says why.
 - Otherwise it asks on a cadence kept on disk: one turn after a cut landed, and
   one after an ask that found nothing (the counter stands at 2 either way). The
   file is
@@ -272,12 +323,15 @@ on the machine this was written on, 27 of 305 automatic summaries threw away
 folds the model had already written (2026-12-24). They stood for about 2M tokens of
 originals; the texts themselves were short, some 700 tokens each time.
 
-Now the mod answers first. It cuts every finished result but those of the newest
-three rounds, the task at hand included, and puts the waiting folds in place. That
-stands only when it takes **at least a tenth** off, counted from what the
-conversation really holds; otherwise the engine makes its summary as before. It
-also does when the last such cut was fewer than four responses ago: the engine ends
-a turn whose context fills up right after a compaction three times running.
+Now the mod answers first. It puts the waiting folds in place and cuts finished
+results, the task at hand included, from the oldest on until the conversation is back
+at 55% of the size it fired at; the newest three rounds always stay. What the end of a
+turn had spared, such as web results, is looked at again. Replayed,
+stopping there costs no summary. The cut stands only when it takes **at least a
+tenth** off, counted from what the conversation really holds, and leaves it under 95%
+of the threshold; otherwise the engine makes its summary as before. It also does when
+the last such cut was fewer than four responses ago: the engine ends a turn whose
+context fills up right after a compaction three times running.
 
 Where the engine prepares its summary ahead of time and cutting is going to be
 enough, that preparation is declined, so nobody pays for a summary nobody reads.
@@ -289,6 +343,12 @@ the engine back at its threshold at once. It stood at a third in 0.5.0, which th
 replay above never met; at a tenth it was met 76 times and spared 21 summaries. The
 others were put off, not avoided: by then much of a conversation is reasoning,
 screenshots, attachments and the system prompt, which this mod does not touch.
+
+When the engine does summarize, cards and checkpoints go with everything else, and
+with them the names under which the originals can be opened. So the mod puts a list
+right behind the summary: up to 20 folds and the 40 newest results it had kept, each
+with the call it came from, in the folders they lie in. The next cut leaves it where
+it is, and the next summary carries it on. Nothing is listed when nothing was kept.
 
 It is not the cheaper way: what stays is written to the cache again, and it is
 several times what a summary leaves. `takeover` off leaves the threshold to the
@@ -320,8 +380,8 @@ Tool Bash result collapsed, call id toolu_01Xy. 640 lines, 24051 chars.
 Argument: {"command":"npm test"}
 First lines:
 …
-Error lines:
-…
+Error lines (5 of 12):
+207: …
 Last lines:
 …
 Full original kept as JSON at ~/.claude/live-compact/shadow/<session>/toolu_01Xy.json; the "text" field holds it verbatim (sha256 92420007). Page through it with mcp__cc-live-compact__live_compact_context {"action":"read","target":"toolu_01Xy"}.
@@ -330,13 +390,15 @@ The middle was dropped here; the copy named above is the exact text — running 
 
 The card says what it is so a later turn cannot read an old excerpt as a fresh
 instruction or an authorization. Beyond that it keeps what the removed output
-is usually read for: the call's arguments, the opening lines, any line that
-looks like an error, and the tail, plus the size of what went. A tail alone —
+is usually read for: the call's arguments, the opening lines, the first five
+lines that look like an error with their line numbers, and the tail, plus the size
+of what went. When there were more errors it says how many. A tail alone —
 what this port kept before 0.3 — is the least useful slice of a command's
 output.
 
 A line longer than 200 characters is clipped, so one minified file or one long
-JSON row cannot fill the card. A result of at most 12 lines and 512 characters
+JSON row cannot fill the card. When there are only a few lines, as in prose, they
+share 2,400 characters instead, and the card says that the rest of them is gone. A result of at most 12 lines and 512 characters
 is kept whole; a pointer (32,000 tokens or more) keeps two lines at each end
 instead of eight and says that the body is gone.
 
@@ -356,6 +418,27 @@ block beside its card because Pi's context-edit API takes content blocks; here
 the only way to keep an image is to leave its row whole, and that is what the
 cut does.
 
+### What travels with a result
+
+The engine hangs messages of its own on a tool result: what you typed while the
+model was working, the end of a background task, the rules of a folder it has just
+entered, what one of your hooks had to say, the note that somebody else changed a
+file, the text of the skills in use after a summary. A hook does not see them in the
+row it is given, and a row handed back changed loses them. On one machine 27 of the
+113 messages a person had typed in the middle of a turn were lost that way at a
+rewrite (2026-12-25).
+
+So the mod reads the list the engine is about to send and puts such messages back
+as rows of their own, right after the results they came with. That goes for anything
+it does not know, too. Left out is only what the engine sends again by itself (its
+lists of tools, skills and agents, the environment) and what was a reminder for the
+moment. Beside a fold it keeps your words and what still holds, such as rules, skills
+and running tasks; news of the finished stage goes into the archive with it.
+
+A picture cannot be put back, so a result with a picture in it or beside it is never
+cut or folded. The same goes where it cannot be told what belongs to whom: with
+something loose beside the results of several calls, all of them stay. When the list cannot be read at all, nothing is cut.
+
 ## Not asking after a bad turn
 
 A turn that ended on an API error or an interrupt leaves the request that
@@ -367,9 +450,10 @@ figures have been seen to land beside that measure rather than in place of it.
 
 A history whose tool pairing is already broken is never rewritten — see
 `pairingProblem` in `hooks/plan.ts`. It checks the list going in and the list
-coming back and drops the cut when either one would fail the API's rule. A cut
-cannot repair a broken history, and rewriting one only buries why the session
-stopped answering.
+coming back and drops the cut when either one would fail the API's rule. What
+counts going in is the list the engine sends, not the session's own rows, which
+may show a call after its result. A cut cannot repair a broken history, and
+rewriting one only buries why the session stopped answering.
 
 That check reads the list at **message** level (`messagesOf`). This host hands
 one row per content block: an assistant message making three calls arrives as
@@ -416,8 +500,8 @@ conversation, so several checks that look obvious read wrong. What holds:
   `turn.complete`, and the planner only cuts rounds finished before the last
   result-free user row — which at that moment is the prompt the turn started
   from. So the results a turn just produced are never what that turn cuts; they
-  become candidates on the next one, unless the conversation is near the gate and
-  the running task is being cut as well. The hook itself runs after the `/compact`
+  become candidates on the next one, unless nothing stands in for the engine's
+  summary and there is little room left: then the running task is cut as well. The hook itself runs after the `/compact`
   row has landed, which is a later row, and that is why one cut can take
   several older rounds at once.
 - **A turn that was passed over says nothing.** No `Not compacted · …` line
@@ -434,21 +518,13 @@ next turn starts from `{ turns: 0, cadence: 1 }`.
 Seen once on 0.3.5: turn 1 wrote its counter under one session id, while the cut
 and the turns after it ran under a fork with a different one.
 
-**What this costs, measured on 0.3.12 — and deliberately not fixed.** Of the
-five fields in the file, only `turns` and `cadence` drive a decision. `cut` and
-`seen` are diagnostics: they are read back to validate their shape, and `seen`
-only to carry row counts into a turn whose host gave no reading. `blocked` is
-cleared at the top of every turn. And the fresh `cadence` is `CADENCE_FIRST = 1`,
-not the steady-state 2 — so a new id does not make the mod wait two turns, it
-makes it eligible on the very first one. A reset removes a throttle; it does not
-add a delay.
-
-What is actually lost is continuity, not correctness: `cut` and `seen` start
-over, so "how many cuts did this conversation take" has to be reassembled from
-several `state/*.json` files. The one behavioural wrinkle is the cooldown — a cut
-leaves `CADENCE_AFTER_CUT = 2`, and a `/compact` that changes the id right after
-a cut resets that to 1, skipping the cooldown. Harmless in practice: the next
-turn usually finds nothing over `chunkMin` and returns before asking.
+**What this costs, and deliberately not fixed.** A new id starts with a cadence of
+`CADENCE_FIRST = 1`, not the steady-state 2, so a reset removes a throttle; it does
+not add a delay. Totals and sizes start over, so "how many cuts did this
+conversation take" has to be put together from several `state/*.json` files, and
+what the fold policy had learned is gone. Folds accepted but not yet applied are in
+that file too. They are applied when their turn ends, so they are lost only if the
+id changes between the two; the ranges then stay whole and can be offered again.
 
 Keying the file to the conversation rather than the engine session would restore
 the bookkeeping. It is not done on purpose: it buys continuity only, at the cost
@@ -496,7 +572,8 @@ cat ~/.claude/live-compact/state/<id>.json
 |---|---|
 | `turns` / `cadence` | countdown to the next ask; the ask happens when `turns >= cadence` |
 | `seen.tokens` / `seen.window` | the last reading, straight from the engine |
-| `seen.gate` | where this mod stands down — `GATE_SHARE` of the count the engine reports it summarizes at |
+| `seen.gate` | near the summary: `GATE_SHARE` (80%) of the size the engine summarizes at, or `bigGate` when that is lower |
+| `fired` | the size the engine once summarized at, short of its report, and that report |
 | `seen.plan.candidates` | finished rounds old enough to cut |
 | `seen.plan.beforeFloor` | how many of those sit before the last card and are skipped |
 | `seen.plan.floor` | row index of the last card; `-1` means this session has never cut |
@@ -522,9 +599,12 @@ Any of these is normal, and none of them writes a line anywhere:
 - no **single** tool result reached `chunkMin` (1,000 tokens) — the round's total
   size is irrelevant, one big result is what pays;
 - every candidate sat before `floor`, i.e. in a part already compacted;
-- the round belongs to the task still running, or was inside the newest `keepRounds`;
+- the round belongs to the task still running, or was inside the newest `keepRounds`,
+  or nobody has typed a prompt since the last summary;
 - with `cutTiming: economic`, the cut would not pay yet;
-- `tokens` below the start (`minTokens`, or 55% of the engine's count) or past `gate`.
+- `tokens` below the start (`minTokens`, or 70% of the engine's count, 55% with
+  `takeover` off), or past a `bigGate` you set;
+- the list the engine sends could not be read, or breaks tool pairing (`blocked` says which).
 
 ### Checking a card against its copy
 
@@ -594,9 +674,9 @@ at 09:40:25, so its card never appeared; the copy read after the summary survive
 to be cut.
 
 The number worth tuning against: the host summarises at roughly 220,000 tokens.
-This mod stands down at 383,200 on that machine — 80% of the 479,000-token
-threshold the engine reports, and below `bigGate`. Its stand-down point is
-therefore never reached, and the host always gets there first.
+This mod starts at 335,300 on that machine, 70% of the 479,000 tokens the engine
+reports, so the host gets there first. The takeover answers then, the mod notes the
+size, and for the rest of the session it starts at 70% of that.
 
 ```sh
 python -I -c "
@@ -643,8 +723,7 @@ only in a band:
 
 An English result would need 128,000 characters to cross the threshold, which
 nothing here delivers. Chinese past 50,000 characters would have to arrive from
-somewhere other than `Bash` or a single `Read`, and past `bigGate` the planner
-stands down before it looks at shapes at all. Inside the band is a hand-built
+somewhere other than `Bash` or a single `Read`. Inside the band is a hand-built
 case, not something a working session produces.
 
 What a pointer buys is not volume. Card size is set by how many lines the result
@@ -778,7 +857,7 @@ It asks only when it has a reason, and reads the cheapest thing first:
 1. **The window.** `$.session.usage({ breakdown: "summary" })` answers the
    last response's input tokens, the window, and — inside the local
    breakdown — the count the engine's own summarizer fires at. Below
-   the start, or past the gate, nothing is asked.
+   the start, or past a `bigGate` you set, nothing is asked.
 2. **The session's rows**, when `$.session.messages()` answers with them. A
    list adding up to less than `minTokens` is treated as a tail rather than
    the conversation, and decides nothing. A list that is big enough is
@@ -855,7 +934,7 @@ out. The replay found two mistakes the suites had not, both fixed and covered no
 The suites also run with no host and no `claude` on `PATH`:
 
 ```sh
-bash test-harness/run.sh        # → 200 tests, 200 pass, 0 fail
+bash test-harness/run.sh        # → 352 tests, 352 pass, 0 fail
 ```
 
 `test-harness/stand-in/testing.js` supplies the one module the suites import —
